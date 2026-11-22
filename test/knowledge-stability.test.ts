@@ -165,10 +165,19 @@ test('C2 失效②：域类翻转（工程 → 交易）→ 立即重选', async
   assert.ok(trade.includes('收盘轮'), '交易查询时交易条目不再降权')
 })
 
-test('C3 断言化：单条 ≤120 字符单行、整块 ≤1200 字符、超长条目截断加省略号', async () => {
-  const long = '程序化生成的验收说明：'.repeat(20)
+test('C3 断言化：单条 ≤120 字符单行、整块 ≤1200 字符；真超长的单句必须标省略号', async () => {
+  // C7（2026-11-22）改变了本条的形态前提：渲染文本改由 factLineOf 提取「第一句
+  // 事实」，所以「正文很长」≠「注入条目很长」——夹具必须**一句话就超过预算**，
+  // 才仍在验证「截断必须留痕」这条契约（否则测的是提取器的句数，不是截断）。
+  const oneSentence = '程序化生成的验收说明'.repeat(20) // 无句号：整段是一句
   const items: Item[] = []
-  for (let i = 1; i <= 12; i += 1) items.push(engItem(i, 0.30 - i * 0.01, long))
+  for (let i = 1; i <= 12; i += 1) {
+    items.push({
+      id: `mem_englong00000${i}`,
+      score: 0.30 - i * 0.01,
+      content: `# 功能名 长句验收 ${i}\n${oneSentence}`,
+    })
+  }
   const h = makeHarness(items)
   await feedUser(h.listeners, '插件加载失败怎么办')
   const text = await assemble(h.listeners)
@@ -178,8 +187,10 @@ test('C3 断言化：单条 ≤120 字符单行、整块 ≤1200 字符、超长
     const body = line.replace(/^- \[knowledge\|score=[0-9.]+\] /, '')
     assert.ok(!body.includes('\n'), '条目必须单行')
     assert.ok(body.length <= 121, `单条 ≤120 字符（实测 ${body.length}）：${body.slice(0, 20)}…`)
-    assert.ok(body.endsWith('…'), '超长条目必须以省略号收尾（保留「被截断」这一事实）')
   }
+  // 判别力：夹具确实是「一句话超过 120 字」，否则下面的省略号断言会空转成假绿
+  assert.ok(oneSentence.length > 120, `夹具未超预算（${oneSentence.length}）——省略号断言会空转`)
+  assert.ok(lines.some((l) => l.endsWith('…')), '被截断的条目必须以省略号留痕')
   const blockBody = text.slice(text.indexOf('\n') + 1)
   assert.ok(blockBody.length <= 1200, `整块 ≤1200 字符（实测 ${blockBody.length}）`)
 })

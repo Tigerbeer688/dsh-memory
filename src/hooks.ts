@@ -64,13 +64,15 @@
 
 import '@deepseek-ai/dsh-session'
 import '@deepseek-ai/dsh-system-prompt'
+import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { MdcgClient } from './lib/mdcg_client.js'
 import { escapePromptBraces, renderUntrustedMemoryBlock } from './lib/prompt_safety.js'
 import { HookAuditRecorder, kindOf, type HookWriteRole } from './lib/hook_audit.js'
-import { InjectReceiptLogger, type InjectReceipt, type RouteReceiptState } from './lib/inject_receipt.js'
+import { InjectReceiptLogger, type InjectItem, type InjectReceipt, type RouteReceiptState } from './lib/inject_receipt.js'
+import { citeTokens, factLineOf } from './lib/lesson_text.js'
 // 运行期会话状态单点（B 治本批）：观测在 hooks 面，写归因注入在工具面
 // （src/tools.ts）——两处共用同一状态，见 lib/session_state.ts 头注。
 import { currentSession, noteSession, UNASSIGNED_SESSION } from './lib/session_state.js'
@@ -88,8 +90,10 @@ import { currentSession, noteSession, UNASSIGNED_SESSION } from './lib/session_s
  *  纪律：**改动任一注入块的文本形态（标题 / 条目格式 / 分隔符 / 尾部指令）必须 +1**。
  *  只标「形态版本」而不标 commit：每改一行源码就变会让注入文本天天漂移，反而制造
  *  宿主快照追加（见 system-prompt/assemble 处的稳定性契约）。
- *  1 = 无戳形态（≤ 22ca6995）。 */
-const INJECT_FMT = 2
+ *  1 = 无戳形态（≤ 22ca6995）。
+ *  3 = C7 剥抬头（2026-11-22）：教训条目改由 factLineOf 提取「第一句事实」，
+ *      不再从 preview 首 120 字直取——后者 61%（71/117）被 CCG 五要素抬头占满。 */
+const INJECT_FMT = 3
 /** 渲染进各注入块标题行的版本标记。纯静态串，不随数据变动，不引入快照churn。 */
 const INJECT_STAMP = `lingshu:fmt=${INJECT_FMT}`
 
@@ -672,7 +676,7 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
     // 宿主每步判定"渲染文本变了"→ 追加快照，白烧上下文（本块实测平均 ~3.6 KB/次）。
     // 改：按会话**定版（pin）**——选定的一组连同渲染文本一起钉住，连续 PIN_ROTATE_STEPS
     // 步原样重推；只有 ①无定版 ②域类翻转 ③轮换期到 ④定版节点从候选中消失 才重选。
-    interface KnowledgePin { text: string; ids: string[]; domain: boolean; born: number }
+    interface KnowledgePin { text: string; ids: string[]; domain: boolean; born: number; items: InjectItem[] }
     const knowledgePin = new Map<string, KnowledgePin>()
     /** 定版轮换期（步）。12 步一轮 → 相邻步变化率上限约 1/12 ≈ 8%。 */
     const PIN_ROTATE_STEPS = 12
@@ -682,9 +686,16 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
       // 没有它，验收只能靠「重启后猜」：C5 第一轮我就是这么错断的，重启 #5 那次
       // 「route 块没出现」至今也无法区分「成功但无能力」与「仍在失败」。
       let stepSid = '__global__'
+      /** C8a：本步的查询原文（收尾处做摘要用；try 内赋值，失败即空串）。 */
+      let stepQuery = ''
       let lessonReceipt: InjectReceipt['lesson'] = null
       let routeReceipt: InjectReceipt['route'] = null
       let routeErrText: string | undefined
+      // C8a（2026-11-22）：回执的可观测面——逐条 id/字数/是否剥抬头/可引用编号。
+      // 定版复用路径没有逐条数据，故连同 pin 一起钉住（见 KnowledgePin.items）。
+      let lessonItems: InjectItem[] | undefined
+      // C8a：查询的域判定（知识块内算出、回执里用；未进知识块则 undefined）。
+      let queryIsMarketReceipt: boolean | undefined
       try {
         // 异步取最近记忆节点（失败静默——不阻塞模型请求）
         if (graph.isReady()) {
@@ -716,6 +727,7 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
           assembleSeq += 1
           // C6：查询词只取**本会话**最近一条真实用户输入（同进程多会话不串台）
           const lastUserMsg = lastUserMsgBySession.get(rKey) ?? ''
+          stepQuery = lastUserMsg
           const text = formatTimelineDecayed(
             await graph.timeline(recallLimit, sid ? { session: sid } : {}))
             .replace(/\uFFFD/g, '')
@@ -764,6 +776,12 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                 nid: string
                 score: number
                 preview: string
+                /** C7：fact（已剥抬头后的第一句事实）与是否真的剥掉了抬头。 */
+                fact: string
+                /** C7：本条携带的可引用编号（回执 items[].cites；采纳接头器的锚点）。 */
+                cites: string[]
+                /** C7：该节点原本首行即 CCG 抬头（回执据此统计抬头率）。 */
+                factHead: boolean
                 key: string
                 adjusted: number
                 domainPenalized: boolean
@@ -788,6 +806,11 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                 + '|清仓|建仓|交易|板块|收盘|开盘|盘中|闸门|均利|K线|行情|交割单|成交额|个股|标的'
                 + '|daily_qfq|review_winner|run_market_analysis)', 'i')
               const queryIsMarket = MARKET_DOMAIN_RE.test(query)
+              queryIsMarketReceipt = queryIsMarket
+              // C3 断言化预算（上提：C7 的 fact 提取也需要它，原先声明在渲染函数旁，
+// 而候选构造在渲染之前执行——原地声明会撞 TDZ）。
+              const ITEM_MAX_CHARS = 120
+              const KNOWLEDGE_MAX_CHARS = 1200
               const candidates: KnowledgeCandidate[] = []
               for (const r of kItems as any[]) {
                 const content = String((r && r.content) || (r && r.node && r.node.content) || '')
@@ -813,10 +836,17 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                 if (!(preview.length > 20 && score >= 0.1)) continue
                 const nodeIsMarket = MARKET_DOMAIN_RE.test(tagText) || MARKET_DOMAIN_RE.test(preview)
                 const domainPenalized = !queryIsMarket && nodeIsMarket
+                // C7：fact 用**更宽的正文窗口**（600 字）提取——preview 已在上面被
+                // slice(0,200) 截断，抬头占掉 150 字时就没有正文可剥了（实测抬头
+                // 最长的一段是「# 验证方式… # 不适用条件… # 子功能…」串）。
+                const fact = factLineOf(content.slice(0, 600), ITEM_MAX_CHARS)
                 candidates.push({
                   nid,
                   score,
                   preview,
+                  fact: fact.text,
+                  factHead: fact.headRemoved,
+                  cites: citeTokens(content.slice(0, 600)),
                   key: preview.slice(0, 160),
                   adjusted: (score / (1 + Math.log1p(access) / Math.log(21))) * (domainPenalized ? 0.35 : 1),
                   domainPenalized,
@@ -838,10 +868,11 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               // RECALL_MAX_CHARS=1400，这里没有），实测均值 ~3.6 KB、最长 8 KB+，
               // 其中大量是「## 事实（…实测…）```python…```」的过程叙述——对当轮判断
               // 没有可执行信息，只稀释注意力。超长条目截断成一句断言 + 省略号。
-              const ITEM_MAX_CHARS = 120
-              const KNOWLEDGE_MAX_CHARS = 1200
               const renderItem = (c: KnowledgeCandidate): string => {
-                const oneLine = c.preview.replace(/\s+/g, ' ').trim()
+                // C7（2026-11-22）：渲染用 fact（已剥 CCG 抬头、已按条目预算截断），
+                // preview 仅在 fact 为空时兜底。两者都是单行纯文本，C2 定版按文本
+                // 逐字节比较，形态改变不影响该契约（同一步骤内仍逐字节稳定）。
+                const oneLine = (c.fact || c.preview).replace(/\s+/g, ' ').trim()
                 const body = oneLine.length > ITEM_MAX_CHARS
                   ? `${oneLine.slice(0, ITEM_MAX_CHARS)}…` : oneLine
                 return `- [knowledge|score=${c.score.toFixed(2)}] ${body}`
@@ -858,6 +889,7 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               if (canReusePin) {
                 kText = pin!.text
                 lessonReceipt = { n: pin!.ids.length, ids: pin!.ids, pinned: true }
+                lessonItems = pin!.items
               }
               // 未命中定版 → 重选（C1 跨域配额 + 轮换 + 断言化渲染）
               if (!canReusePin) {
@@ -897,6 +929,13 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               }
               kText = lines.join('\n')
               const renderedIds = chosen.slice(0, lines.length).map(c => c.nid)
+              // C8a：逐条可观测属性（与 renderedIds 同序、同长）
+              const renderedItems: InjectItem[] = chosen.slice(0, lines.length).map(c => ({
+                id: c.nid,
+                chars: renderItem(c).length,
+                head: c.factHead,
+                cites: c.cites,
+              }))
               // 定版：渲染文本与所用节点 id 一并钉住；域类/出生序号用于失效判定
               if (kText) {
                 knowledgePin.set(rKey, {
@@ -904,8 +943,10 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                   ids: renderedIds,
                   domain: queryIsMarket,
                   born: assembleSeq,
+                  items: renderedItems,
                 })
                 lessonReceipt = { n: renderedIds.length, ids: renderedIds, pinned: false }
+                lessonItems = renderedItems
               }
               }
               if (kText) {
@@ -986,6 +1027,19 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
       catch { /* 静默：召回失败不影响请求 */ }
       // C4 回执落盘（静默，不参与任何判定）：本步注入了什么、route 什么结局。
       // 之后验收直接读 ~/.dsh/logs/dsh-memory-inject.jsonl，不必重启猜因。
+      //
+      // ── C8a（2026-11-22）加两个可观测面 ──
+      // ① query 摘要：旧回执只有「注入了什么」，没有「为什么注入」——8 天总账能算出
+      //    抬头率/长尾塌缩，却答不了「这条对不对症」。故记 `qh`（sha1 前 8 hex，可分组
+      //    不可反查）+ 可选 `q`（≤120 字摘要）+ `qm`（域判定结论）。
+      //    隐私口径：**默认只落 hash**；要落原文须显式 DSH_MEMORY_RECEIPT_QUERY=text。
+      // ② 采纳锚点：`items[].cites` 存本条携带的 `#106` / `HR#24`。回执写的时候答案
+      //    还不存在，所以「有没有被引用」只能离线接（scripts/recall_adoption.mjs 读
+      //    ~/.dsh/sessions/<ws>/session-*/session.v4.jsonl.zstd 里的 assistant/message）。
+      const qMode = (process.env.DSH_MEMORY_RECEIPT_QUERY || 'hash').trim().toLowerCase()
+      const qFlat = String(stepQuery || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+      const qHash = qFlat ? createHash('sha1').update(qFlat).digest('hex').slice(0, 8) : undefined
+      const qText = qMode === 'text' && qFlat ? qFlat : undefined
       receipt.log({
         t: new Date().toISOString(),
         sid: stepSid,
@@ -994,6 +1048,10 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
           .filter((name) => name.startsWith('lingshu:')),
         lesson: lessonReceipt,
         route: routeReceipt,
+        ...(qHash && qMode !== 'off' ? { qh: qHash } : {}),
+        ...(qText ? { q: qText } : {}),
+        ...(qMode !== 'off' && queryIsMarketReceipt !== undefined ? { qm: queryIsMarketReceipt } : {}),
+        ...(lessonItems ? { items: lessonItems } : {}),
         ...(routeErrText === undefined ? {} : { err: routeErrText }),
       })
       return next()

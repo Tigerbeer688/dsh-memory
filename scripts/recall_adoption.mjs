@@ -1,0 +1,243 @@
+#!/usr/bin/env node
+/**
+ * recall_adoption.mjs · 灵枢召回的「采纳」接头器（C8b，2026-11-22）
+ *
+ * ── 为什么必须离线接 ──
+ * 回执在 `system-prompt/assemble` 里写，那一刻**答案还不存在**。所以「注入的这条
+ * 教训有没有被用上」不可能在写入时算出来，只能在事后把回执与同会话的 assistant
+ * 回复按时间窗口接起来。
+ *
+ * ── 数据来源（都验证过形状）──
+ *   回执：~/.dsh/logs/dsh-memory-inject.jsonl
+ *         每行 { t, sid, blocks, lesson{n,ids,pinned}, route, qh?, q?, qm?, items?[] }
+ *   存档：~/.dsh/sessions/<workspace>/<sid>/session.v4.jsonl.zstd
+ *         记录 { type, seq, time, data, surfaceOp }；assistant 回复是
+ *         { type:'assistant/message', time:<ms>, data:{ message:{ content:[{type:'text'|'reasoning', text}] } } }
+ *
+ * ── 判定口径（**必须按这个口径读结论**）──
+ *   cited      回复里出现了该条目携带的可引用编号（`#106` / `HR#24`）。
+ *   topic_only 回复与节点正文的 2-gram 重合率 ≥ 阈值（弱证据，只当参考）。
+ *   none       两者都没有。
+ *
+ *   `cited` 仍然是**弱证据**：提到编号 ≠ 该条影响了结论。本脚本能回答的是
+ *   「被引用率」，回答不了「改变了哪个判断」——报告里不许把两者混写。
+ *
+ * 用法：
+ *   node scripts/recall_adoption.mjs                 # 最近 7 天，落盘 + 打印汇总
+ *   node scripts/recall_adoption.mjs --days 30 --dry # 只看汇总，不落盘
+ *   node scripts/recall_adoption.mjs --sid session-xxx
+ */
+import { createReadStream, existsSync, readdirSync, readFileSync, statSync, appendFileSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
+
+const HOME = homedir()
+const RECEIPT = join(HOME, '.dsh', 'logs', 'dsh-memory-inject.jsonl')
+const OUT = join(HOME, '.dsh', 'logs', 'dsh-memory-adoption.jsonl')
+const SESSIONS = join(HOME, '.dsh', 'sessions')
+
+const argv = process.argv.slice(2)
+const argStr = (name) => {
+  const i = argv.indexOf(`--${name}`)
+  if (i < 0) return null
+  const v = argv[i + 1]
+  return v && !v.startsWith('--') ? v : null
+}
+const DAYS = Number(argStr('days') ?? 7) || 7
+const DRY = argv.includes('--dry')
+const ONLY_SID = argStr('sid')
+const TOPIC_MIN = Number(argStr('topic-min') ?? 0.3) || 0.3
+/** 允许换回执文件（自检用；生产缺省读真实日志）。 */
+const RECEIPT_PATH = argStr('receipts') || RECEIPT
+
+/** 该条目是不是"新格式"（有 items/cites 才谈得上采纳）。 */
+const hasAnchors = (r) => Array.isArray(r?.items) && r.items.some((it) => Array.isArray(it?.cites) && it.cites.length > 0)
+
+function readReceipts() {
+  if (!existsSync(RECEIPT_PATH)) return []
+  const out = []
+  for (const line of readFileSync(RECEIPT_PATH, 'utf8').split('\n')) {
+    if (!line.trim()) continue
+    try { out.push(JSON.parse(line)) } catch { /* 坏行跳过 */ }
+  }
+  return out
+}
+
+/** 找到某 sid 的存档文件（目录名就是 sid）。没找到返回 null，不猜。 */
+function archiveOf(sid) {
+  if (!existsSync(SESSIONS)) return null
+  const stacks = readdirSync(SESSIONS).map((w) => join(SESSIONS, w))
+  for (const ws of stacks) {
+    let names = []
+    try { names = readdirSync(ws) } catch { continue }
+    if (!names.includes(sid)) continue
+    const f = join(ws, sid, 'session.v4.jsonl.zstd')
+    if (existsSync(f)) return f
+  }
+  return null
+}
+
+/** 解压 + 解析会话存档 → assistant 回复列表 [{timeMs, text}]。 */
+function repliesOf(file) {
+  const raw = zstdDecompressSync(readFileSync(file)).toString('utf8')
+  const out = []
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    let ev
+    try { ev = JSON.parse(line) } catch { continue }
+    if (ev?.type !== 'assistant/message') continue
+    const parts = ev?.data?.message?.content
+    if (!Array.isArray(parts)) continue
+    // 只算正文：reasoning 是模型的内部草稿，把它算成"采纳"会让命中率虚高
+    const text = parts.filter((p) => p?.type === 'text').map((p) => String(p.text ?? '')).join('\n')
+    if (!text.trim()) continue
+    out.push({ timeMs: Number(ev.time) || 0, text })
+  }
+  return out.sort((a, b) => a.timeMs - b.timeMs)
+}
+
+/** 节点正文（按 id 在真源里找）；找不到返回 ''，不猜。 */
+let nodeIndex = null
+function nodeBody(id) {
+  if (nodeIndex === null) {
+    nodeIndex = new Map()
+    const root = process.env.LINGSHU_MDCG_ROOT || join(HOME, 'AEIS', 'data', 'mdcg')
+    const fallback = join('C:\\study', 'newtest', 'lingshu')
+    for (const r of [root, fallback]) {
+      if (!existsSync(r)) continue
+      const walk = (d) => {
+        for (const name of readdirSync(d)) {
+          const p = join(d, name)
+          let st
+          try { st = statSync(p) } catch { continue }
+          if (st.isDirectory()) { walk(p); continue }
+          if (name.endsWith('.md')) nodeIndex.set(name.slice(0, -3), p)
+        }
+      }
+      try { walk(r) } catch { /* 目录不可读就跳过 */ }
+    }
+  }
+  const p = nodeIndex.get(id)
+  if (!p) return ''
+  try { return readFileSync(p, 'utf8') } catch { return '' }
+}
+
+/** 2-gram 集合（去空白与标点），用于弱证据的 topic 重合率。 */
+const bigrams = (s) => {
+  const t = s.replace(/[\s\p{P}\p{S}]/gu, '')
+  const out = new Set()
+  for (let i = 0; i + 1 < t.length; i += 1) out.add(t.slice(i, i + 2))
+  return out
+}
+
+function classify(replyText, items) {
+  const cites = items.flatMap((it) => it.cites || [])
+  const cited = cites.filter((c) => replyText.includes(c))
+  if (cited.length) return { level: 'cited', cited }
+  const rb = bigrams(replyText)
+  let best = 0
+  for (const it of items) {
+    const body = nodeBody(it.id)
+    if (!body) continue
+    const nb = bigrams(body.slice(0, 800))
+    if (!nb.size) continue
+    let hit = 0
+    for (const g of nb) if (rb.has(g)) hit += 1
+    best = Math.max(best, hit / nb.size)
+  }
+  return { level: best >= TOPIC_MIN ? 'topic_only' : 'none', cited: [], overlap: Number(best.toFixed(3)) }
+}
+
+function main() {
+  const rows = readReceipts()
+  const since = Date.now() - DAYS * 86400_000
+  const sel = rows
+    .filter((r) => Date.parse(r.t) >= since)
+    .filter((r) => !ONLY_SID || r.sid === ONLY_SID)
+  const by = new Map()
+  for (const r of sel) {
+    if (!by.has(r.sid)) by.set(r.sid, [])
+    by.get(r.sid).push(r)
+  }
+
+  const records = []
+  let noArchive = 0
+  let noAnchors = 0
+  for (const [sid, list] of by) {
+    const noAnchorSteps = list.filter((r) => !hasAnchors(r)).length
+    noAnchors += noAnchorSteps
+    const archive = archiveOf(sid)
+    if (!archive) { noArchive += list.length; continue }
+    const replies = repliesOf(archive)
+    const sorted = list.slice().sort((a, b) => Date.parse(a.t) - Date.parse(b.t))
+    for (let i = 0; i < sorted.length; i += 1) {
+      const r = sorted[i]
+      if (!hasAnchors(r)) continue
+      const from = Date.parse(r.t)
+      const to = i + 1 < sorted.length ? Date.parse(sorted[i + 1].t) : from + 15 * 60_000
+      const replyText = replies
+        .filter((x) => x.timeMs >= from && x.timeMs < to)
+        .map((x) => x.text)
+        .join('\n')
+      const items = r.items.filter((it) => Array.isArray(it.cites) && it.cites.length)
+      const v = classify(replyText, items)
+      records.push({
+        sid, t: r.t, qh: r.qh ?? null, qm: r.qm ?? null,
+        ids: (r.lesson?.ids ?? items.map((x) => x.id)),
+        cites: [...new Set(items.flatMap((it) => it.cites || []))],
+        cited: v.cited, level: v.level, overlap: v.overlap ?? null,
+        replyChars: replyText.length,
+      })
+    }
+  }
+
+  // 汇总（按步数，不按会话数——一个长会话能盖住几十个短会话）
+  const n = records.length
+  const cnt = { cited: 0, topic_only: 0, none: 0 }
+  for (const r of records) cnt[r.level] += 1
+  const byDay = new Map()
+  for (const r of records) {
+    const d = new Date(r.t).toLocaleDateString('sv-SE')
+    const cur = byDay.get(d) ?? { n: 0, cited: 0, topic: 0 }
+    cur.n += 1
+    if (r.level === 'cited') cur.cited += 1
+    if (r.level === 'topic_only') cur.topic += 1
+    byDay.set(d, cur)
+  }
+
+  console.log(`窗口：最近 ${DAYS} 天；回执行 ${sel.length}；涉及会话 ${by.size}`)
+  console.log(`可算采纳的步（回执带 items+cites）：${n}`)
+  if (noArchive) console.log(`⚠️ 无会话存档而跳过的步：${noArchive}（存档缺失/已清理，非判定为未采纳）`)
+  if (noAnchors) console.log(`ℹ️ 旧格式步（无 items，不计）：${noAnchors}`)
+  if (!n) {
+    console.log('\n没有可算的步。新格式（C8a）上线后才有 items/cites；历史回执无法回溯计算——')
+    console.log('这是设计边界，不是"采纳率为 0"。')
+    return
+  }
+  console.log(`\ncited ${cnt.cited}（${(100 * cnt.cited / n).toFixed(0)}%）· `
+    + `topic_only ${cnt.topic_only}（${(100 * cnt.topic_only / n).toFixed(0)}%）· `
+    + `none ${cnt.none}（${(100 * cnt.none / n).toFixed(0)}%）`)
+  console.log('\n按日：')
+  for (const [d, v] of [...byDay.entries()].sort()) {
+    console.log(`  ${d}  步 ${String(v.n).padStart(3)}  cited ${String(v.cited).padStart(3)}`
+      + `  topic ${String(v.topic).padStart(3)}`)
+  }
+  const hot = new Map()
+  for (const r of records) for (const c of r.cited) hot.set(c, (hot.get(c) ?? 0) + 1)
+  if (hot.size) {
+    console.log('\n被引用最多的编号：')
+    for (const [c, k] of [...hot.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10)) {
+      console.log(`  ${c} × ${k}`)
+    }
+  }
+  console.log('\n注意：cited 只是"回复里出现了该编号"，不等于"该条改变了结论"。')
+
+  if (!DRY) {
+    mkdirSync(dirname(OUT), { recursive: true })
+    for (const r of records) appendFileSync(OUT, `${JSON.stringify(r)}\n`, 'utf8')
+    console.log(`\n已追加 ${records.length} 行 → ${OUT}`)
+  }
+}
+
+main()

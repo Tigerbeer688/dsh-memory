@@ -104,7 +104,7 @@ test('失败不写入缓存 + 20s 节流：三次失败后第 4 次成功即注�
     const fourth = routeBlock(await assemble(h.listeners))
     assert.ok(fourth, '桥就绪后必须补上该块（原实现在此永久无块）')
     assert.ok(fourth!.text.includes('建议能力：verify、remember'), '能力列表应写入块正文')
-    assert.ok(fourth!.text.includes('lingshu:fmt=2'), '路由起手块同样带形态版本戳')
+    assert.ok(/lingshu:fmt=\d+/.test(fourth!.text), '路由起手块同样带形态版本戳')
     assert.equal(h.routeCalls(), 4, '失败 3 次 + 成功 1 次 = 4 次调用')
 
     const again = await assemble(h.listeners)

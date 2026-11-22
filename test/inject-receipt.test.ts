@@ -28,7 +28,11 @@ function tmpFile(tag: string): { dir: string; file: string } {
   return { dir, file: join(dir, 'inject.jsonl') }
 }
 
-function makeHarness(receiptPath: string, routeImpl: () => Promise<unknown>) {
+function makeHarness(
+  receiptPath: string,
+  routeImpl: () => Promise<unknown>,
+  content = '# 功能名 工程教训 1\n构建产物与源码不一致时，先核对符号链接目标。',
+) {
   const listeners = new Map<string, (a?: unknown, b?: unknown, c?: unknown) => Promise<unknown>>()
   const ctx = {
     logger: { info: () => {}, warn: () => {} },
@@ -43,7 +47,7 @@ function makeHarness(receiptPath: string, routeImpl: () => Promise<unknown>) {
         results: [{
           node: {
             id: 'mem_receipt0001.md',
-            content: '# 功能名 工程教训 1\n构建产物与源码不一致时，先核对符号链接目标。',
+            content,
             frontmatter: { id: 'mem_receipt0001', tags: ['dsh'], access_count: 0 },
           },
           score: 0.3,
@@ -165,5 +169,82 @@ test('C4 回执：单文件超阈值滚动成 .1，且坏行不炸读取', () =>
     const rows = logger.read()
     assert.ok(rows.length > 0, '坏行跳过，其余照读')
     assert.ok(rows.every((r) => typeof r.t === 'string'))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+// ---------------------------------------------------------------------------
+// C8a（2026-11-22）：回执加「为什么注入」（查询摘要/域判定）与「能不能被引用」
+// （逐条 chars/head/cites）两个可观测面。
+//
+// 动因：8 天总账（1394 步）算得出抬头率 61%、长尾塌缩、域配额是否生效，却答不了
+// 「这条对不对症」「有没有被引用」——回执里只有 ids。采纳本身**不能**在写入时算
+// （答案还不存在），所以这里只落锚点，接头逻辑在 scripts/recall_adoption.mjs。
+// ---------------------------------------------------------------------------
+
+const CITE_CONTENT = '# 功能名 HR#24 — 禁止捏造数据\n构建产物与源码不一致时，先核对符号链接目标再重装。'
+
+test('C8a 回执：默认只落查询 hash（qh）+ 域判定（qm），不落原文', async () => {
+  const { dir, file } = tmpFile('c8a-hash')
+  const prev = process.env.DSH_MEMORY_RECEIPT_QUERY
+  try {
+    delete process.env.DSH_MEMORY_RECEIPT_QUERY
+    const listeners = makeHarness(file, async () => ({ suggested_capabilities: [] }), CITE_CONTENT)
+    await feed(listeners, '插件加载失败怎么办')
+    await assemble(listeners)
+    const row = readLines(file)[0]
+    assert.match(String(row.qh), /^[0-9a-f]{8}$/, 'qh = sha1 前 8 hex，可分组不可反查')
+    assert.equal(row.q, undefined, '默认不落原文（回执在 ~/.dsh/logs，可能被同步备份）')
+    assert.equal(row.qm, false, '「插件加载失败怎么办」不是交易域查询')
+    assert.ok(!readFileSync(file, 'utf8').includes('插件加载失败'), '原文不得进回执')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_MEMORY_RECEIPT_QUERY
+    else process.env.DSH_MEMORY_RECEIPT_QUERY = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('C8a 回执：显式 DSH_MEMORY_RECEIPT_QUERY=text → 落 ≤120 字摘要；off → 什么都不落', async () => {
+  const { dir, file } = tmpFile('c8a-text')
+  const prev = process.env.DSH_MEMORY_RECEIPT_QUERY
+  try {
+    process.env.DSH_MEMORY_RECEIPT_QUERY = 'text'
+    const listeners = makeHarness(file, async () => ({ suggested_capabilities: [] }))
+    await feed(listeners, `插件加载失败怎么办${'补充说明'.repeat(40)}`)
+    await assemble(listeners)
+    const row = readLines(file)[0]
+    assert.equal(typeof row.q, 'string')
+    assert.ok(row.q.length <= 120, `摘要超预算：${row.q.length}`)
+    assert.ok(row.q.startsWith('插件加载失败怎么办'))
+
+    process.env.DSH_MEMORY_RECEIPT_QUERY = 'off'
+    const offFile = join(dir, 'off.jsonl')
+    const l2 = makeHarness(offFile, async () => ({ suggested_capabilities: [] }))
+    await feed(l2, '插件加载失败怎么办')
+    await assemble(l2)
+    const row2 = readLines(offFile)[0]
+    assert.equal(row2.qh, undefined, 'off = 连 hash 都不落')
+    assert.equal(row2.q, undefined)
+    assert.equal(row2.qm, undefined)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_MEMORY_RECEIPT_QUERY
+    else process.env.DSH_MEMORY_RECEIPT_QUERY = prev
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('C8a 回执：items 逐条记 id/chars/是否剥抬头/cites，定版步沿用同一份', async () => {
+  const { dir, file } = tmpFile('c8a-items')
+  try {
+    const listeners = makeHarness(file, async () => ({ suggested_capabilities: [] }), CITE_CONTENT)
+    await feed(listeners, '插件加载失败怎么办')
+    await assemble(listeners)
+    await assemble(listeners)   // 第二步命中定版（C2）
+    const rows = readLines(file)
+    assert.equal(rows[0].items.length, 1)
+    assert.equal(rows[0].items[0].id, 'mem_receipt0001')
+    assert.ok(rows[0].items[0].chars > 0, 'chars 用于核「单条 ≤120」是否真生效')
+    assert.equal(rows[0].items[0].head, true, '原文首行是 CCG 抬头 → head=true（供抬头率统计）')
+    assert.deepEqual(rows[0].items[0].cites, ['HR#24'], '编号是采纳计数的锚点')
+    assert.deepEqual(rows[1].items, rows[0].items, '定版复用步沿用同一份 items（不重新提取）')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

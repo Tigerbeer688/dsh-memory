@@ -31,6 +31,18 @@ const MAX_BYTES = 4 * 1024 * 1024
 /** route 的结果：成功有建议 / 成功无建议（缓存 ''）/ 失败 / 本步被节流跳过 / 命中上一步缓存。 */
 export type RouteReceiptState = 'ok' | 'empty' | 'fail' | 'throttled' | 'cached' | 'skip'
 
+/** 一条注入项的**可观测属性**（C8a）：不含正文，只留可审计的形状。 */
+export interface InjectItem {
+  /** 节点 id。 */
+  id: string
+  /** 该行渲染长度（含 `- [knowledge|score=x.xx] ` 前缀）。 */
+  chars: number
+  /** 原始节点的首行是否为 CCG 抬头（**已剥**；据此统计抬头率）。 */
+  head: boolean
+  /** 本条携带的可引用编号（`#106` / `HR#24`），采纳计数用。 */
+  cites: string[]
+}
+
 /** 一步注入的回执（**结构，不含正文**）。 */
 export interface InjectReceipt {
   /** ISO 时间。 */
@@ -45,6 +57,14 @@ export interface InjectReceipt {
   route: { state: RouteReceiptState; caps: string[] } | null
   /** 错误摘要（route 失败时的 message；**不含用户/记忆正文**）。 */
   err?: string
+  /** C8a：查询摘要的 sha1 前 8 hex（可分组、不可反查；默认只落它）。 */
+  qh?: string
+  /** C8a：查询摘要原文（≤120 字；**仅** DSH_MEMORY_RECEIPT_QUERY=text 时落）。 */
+  q?: string
+  /** C8a：查询的域判定结论（true = 交易域）。 */
+  qm?: boolean
+  /** C8a：逐条可观测属性（定版复用步沿用钉住的那份）。 */
+  items?: InjectItem[]
 }
 
 /** 注入回执记录器（**静默降级**：构造函数与 log 都不会抛）。 */
