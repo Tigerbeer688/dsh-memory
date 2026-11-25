@@ -212,3 +212,31 @@ test('C7 ⑮：纯标签节点（值全是记账）→ 无可取事实，回退�
   assert.ok(r.text.length > 0, '回退不得为空串')
   assert.equal(r.headRemoved, true)
 })
+
+// ---------------------------------------------------------------------------
+// 2026-11-22 真机重启后验收抓到的第三、四种残余形态（当场修）：
+// ⑯ markdown 粗体标签（`**状态**: [confirmed]` / `*功能名**: …`，bullet 剥星后
+//   剩 `*状态**:`，与普通标签同口径处理）；
+// ⑰ 行尾状态簇（`…均已在执行 [confirmed]`）——只剥状态词白名单，不碰 `[#106]`。
+// ---------------------------------------------------------------------------
+
+test('C7 ⑯：markdown 粗体标签与普通标签同口径（白名单仍把关）', () => {
+  const raw = [
+    '**状态**: [confirmed]',
+    '*功能名**: #85. 用户钦定: 所有建仓必须先过"根治"把关 (2026-08-11)',
+    '**验证方式**: 人工评审',
+  ].join('\n')
+  const r = factLineOf(raw)
+  assert.equal(r.fallback, false, `应取出事实：${r.text}`)
+  assert.ok(r.text.includes('#85') && r.text.includes('用户钦定'), `事实丢了：${r.text}`)
+  assert.ok(!r.text.includes('状态') && !r.text.includes('[confirmed]') && !r.text.includes('验证方式'),
+    `标签/记账漏进注入：${r.text}`)
+})
+
+test('C7 ⑰：行尾状态簇剥掉，但 `[#106]` 这类锚点括号不碰', () => {
+  const withState = factLineOf('提议前未查现行规则(第二次) — 仓位5%与-8%止损均已在执行 [confirmed]')
+  assert.ok(!withState.text.includes('[confirmed]'), `状态簇漏进注入：${withState.text}`)
+  assert.ok(withState.text.includes('仓位5%与-8%止损'), `事实丢了：${withState.text}`)
+  const withCite = factLineOf('复盘漏跑 check_prior_mis [#106]')
+  assert.ok(withCite.text.includes('[#106]'), `锚点括号被误删：${withCite.text}`)
+})

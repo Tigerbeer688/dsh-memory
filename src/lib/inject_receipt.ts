@@ -39,6 +39,9 @@ export interface InjectItem {
   chars: number
   /** 原始节点的首行是否为 CCG 抬头（**已剥**；据此统计抬头率）。 */
   head: boolean
+  /** 2026-11-22：该条是否为**回退原文**（factLineOf 没取到事实句）。回退条＝
+   *  C7 对该形态无能为力，是「看不见教训」的残余池，必须与被剥条分开统计。 */
+  fb: boolean
   /** 本条携带的可引用编号（`#106` / `HR#24`），采纳计数用。 */
   cites: string[]
 }

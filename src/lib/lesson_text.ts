@@ -56,6 +56,13 @@ const CITE_RE = /HR#\d+|(?<![\w#])#\d{2,3}(?!\d)/g
 
 /** 值开头的元数据簇（`[confirmed] [confidence: 1.0 | hits: 1]`）——剥掉，保留其后的事实。 */
 const META_PREFIX_RE = /^(?:\s*\[[^\]]*\])+\s*/
+/** 行尾状态簇（`…均已在执行 [confirmed]`）：只认状态词白名单，不碰 `[#106]` 这类
+ *  可能携带锚点的方括号。2026-11-22 真机渲染实测的第三种残余形态。 */
+const TRAILING_STATE_RE = /\s*\[(?:confirmed|rejected|weakened|pending|deprecated|已确认|已证伪|待验证)\]\s*$/i
+/** 记账清洗：行首元数据簇 + 行尾状态簇。 */
+function stripBookkeeping(s: string): string {
+  return s.replace(META_PREFIX_RE, '').replace(TRAILING_STATE_RE, '').trim()
+}
 
 /** 一条被接受的事实句。 */
 interface Fact {
@@ -161,7 +168,9 @@ function parseLine(line: string): { kept: string[]; labelSeen: boolean } {
         labelSeen = true
         continue
       }
-      const m = seg.match(/^([\u4e00-\u9fa5]{2,6})\s*[:：]?\s*([\s\S]*)$/)
+      // 2026-11-22 真机补：markdown 粗体变体（`**状态**: [confirmed]`、`*功能名**: …`）
+      // 与普通标签同口径——白名单仍由 HEAD_LABELS 把关，粗体只影响已登记的 24 类。
+      const m = seg.match(/^\*{0,2}([\u4e00-\u9fa5]{2,6})\*{0,2}\s*[:：]?\s*([\s\S]*)$/)
       const label = m?.[1] ?? ''
       const rawValue = m?.[2] ?? ''
       if (label && (HEAD_LABELS as readonly string[]).includes(label)) {
@@ -171,7 +180,7 @@ function parseLine(line: string): { kept: string[]; labelSeen: boolean } {
         // 标题类标签（功能名/复发类型）：剥开头的元数据簇（`[confirmed] [confidence:…]`）
         // 后保留值——实测「# 功能名 [confirmed] [confidence: 1.0 | hits: 1] #103. 信号池…」
         // 这种形态很多，不剥簇会把状态标记一起渲进注入。
-        const rest = rawValue.trim().replace(META_PREFIX_RE, '').trim()
+        const rest = stripBookkeeping(rawValue)
         // 值在下一行（多行格式）或剥簇后为空 → 本行只是标签头，不产片段
         //（此前推入空串会占据 chosen[0]，把真正的首句事实挤出注入——#105 实测）。
         if (!rest) continue
@@ -181,7 +190,7 @@ function parseLine(line: string): { kept: string[]; labelSeen: boolean } {
       // 裸行：多行格式的「值行」（`[confirmed] … #105. git push…`、`复盘/分析时适用`）、
       // 以及剥掉 `##` 后的真实标题。剥开头记账簇、丢记账值（与同线版 VALUE_IS_BOOKKEEPING
       // 同口径）；代价是行首的合法 `[…]` 也会被剥——语料里行首带簇几乎全是记账，可接受。
-      const bare = seg.replace(META_PREFIX_RE, '').trim()
+      const bare = stripBookkeeping(seg)
       if (!bare) { labelSeen = true; continue }
       if (isMetaValue(bare)) { labelSeen = true; continue }
       kept.push(bare)

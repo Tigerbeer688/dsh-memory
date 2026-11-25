@@ -245,6 +245,25 @@ test('C8a 回执：items 逐条记 id/chars/是否剥抬头/cites，定版步沿
     assert.ok(rows[0].items[0].chars > 0, 'chars 用于核「单条 ≤120」是否真生效')
     assert.equal(rows[0].items[0].head, true, '原文首行是 CCG 抬头 → head=true（供抬头率统计）')
     assert.deepEqual(rows[0].items[0].cites, ['HR#24'], '编号是采纳计数的锚点')
+    assert.equal(rows[0].items[0].fb, false, '取到了事实句 → fb=false')
     assert.deepEqual(rows[1].items, rows[0].items, '定版复用步沿用同一份 items（不重新提取）')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('C8a 回执：fb 标记回退条（factLineOf 没取到事实句的残余池）', async () => {
+  const { dir, file } = tmpFile('c8a-fb')
+  try {
+    // 纯抬头节点：多行格式、值全是记账 → factLineOf 只能回退原文
+    const listeners = makeHarness(
+      file,
+      async () => ({ suggested_capabilities: [] }),
+      '# 功能名\n# 生效条件\n复盘/分析时适用\n# 验证方式\n人工评审或离线工序声明',
+    )
+    await feed(listeners, '插件加载失败怎么办')
+    await assemble(listeners)
+    const row = readLines(file)[0]
+    assert.equal(row.items.length, 1)
+    assert.equal(row.items[0].fb, true, '回退条必须标 fb=true（否则「看不见教训」的残余池不可统计）')
+    assert.equal(row.items[0].head, true)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

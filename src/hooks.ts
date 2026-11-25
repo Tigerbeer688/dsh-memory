@@ -782,6 +782,8 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                 cites: string[]
                 /** C7：该节点原本首行即 CCG 抬头（回执据此统计抬头率）。 */
                 factHead: boolean
+                /** 2026-11-22：factLineOf 是否回退原文（没取到事实句）——残余池标记。 */
+                factFb: boolean
                 key: string
                 adjusted: number
                 domainPenalized: boolean
@@ -846,6 +848,7 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                   preview,
                   fact: fact.text,
                   factHead: fact.headRemoved,
+                  factFb: fact.fallback,
                   cites: citeTokens(content.slice(0, 600)),
                   key: preview.slice(0, 160),
                   adjusted: (score / (1 + Math.log1p(access) / Math.log(21))) * (domainPenalized ? 0.35 : 1),
@@ -934,6 +937,7 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                 id: c.nid,
                 chars: renderItem(c).length,
                 head: c.factHead,
+                fb: c.factFb,
                 cites: c.cites,
               }))
               // 定版：渲染文本与所用节点 id 一并钉住；域类/出生序号用于失效判定
