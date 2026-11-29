@@ -174,12 +174,15 @@ function main() {
     for (let i = 0; i < sorted.length; i += 1) {
       const r = sorted[i]
       if (!hasAnchors(r)) continue
+      // 2026-11-28 fix: associate each injection with the NEXT assistant reply
+      // in the same session (measured delay ~15s), instead of guessing windows.
+      // For burst injections this maps them to the same reply, which is correct:
+      // one reply may adopt anchors from several injections; each step keeps
+      // its own cites so per-step counting stays intact.
       const from = Date.parse(r.t)
-      const to = i + 1 < sorted.length ? Date.parse(sorted[i + 1].t) : from + 15 * 60_000
-      const replyText = replies
-        .filter((x) => x.timeMs >= from && x.timeMs < to)
-        .map((x) => x.text)
-        .join('\n')
+      const MAX_WAIT_MS = 10 * 60_000
+      const next = replies.find((x) => x.timeMs >= from && x.timeMs < from + MAX_WAIT_MS)
+      const replyText = next ? next.text : ''
       const items = r.items.filter((it) => Array.isArray(it.cites) && it.cites.length)
       const v = classify(replyText, items)
       records.push({
