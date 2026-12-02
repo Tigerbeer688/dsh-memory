@@ -131,9 +131,28 @@ const bigrams = (s) => {
   return out
 }
 
+// 2026-12-02 方案A: 严格编号匹配——边界精确 + 上下文校验，止血 cited 水分。
+// 实测三类水分: ①子串碰撞 #18 命中 HR#18; ②元报告自引用"被引用编号:`#18`×1";
+// ③burst 注入重复命中同一回复。真锚点形如 "=HR#28红线" / "(HR#28)"。
+function isRealCitation(replyText, cite) {
+  // `HR#28` 与 `#18` 分开处理: cite 自带前缀时按完整 token 找。
+  const escaped = cite.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // 边界: 前面不能是字母/数字/#/HR 的后半; 后面不能是数字(防 #1 命中 #18)。
+  const re = new RegExp('(^|[^0-9A-Za-z#])' + escaped + '(?![0-9])', 'g')
+  let m
+  while ((m = re.exec(replyText))) {
+    const start = m.index + m[1].length
+    const ctx = replyText.slice(Math.max(0, start - 70), start + 30)
+    // 元报告自引用: 我在汇报 cited 读数时列编号, 不算真实采纳。
+    if (/被引用编号|引用编号|引用\s*$|cited|采纳验证读数|被引用最多/.test(ctx)) continue
+    return true
+  }
+  return false
+}
+
 function classify(replyText, items) {
-  const cites = items.flatMap((it) => it.cites || [])
-  const cited = cites.filter((c) => replyText.includes(c))
+  const cites = [...new Set(items.flatMap((it) => it.cites || []))]
+  const cited = cites.filter((c) => isRealCitation(replyText, c))
   if (cited.length) return { level: 'cited', cited }
   const rb = bigrams(replyText)
   let best = 0
@@ -190,13 +209,27 @@ function main() {
         ids: (r.lesson?.ids ?? items.map((x) => x.id)),
         cites: [...new Set(items.flatMap((it) => it.cites || []))],
         cited: v.cited, level: v.level, overlap: v.overlap ?? null,
-        replyChars: replyText.length,
+        replyChars: replyText.length, replyHash: replyText.slice(0, 200) + '#' + replyText.length,
       })
     }
   }
 
-  // 汇总（按步数，不按会话数——一个长会话能盖住几十个短会话）
+  // 2026-12-02 方案A: 同一回复去重——burst 注入映射到同一 replyText 时只算一次。
+  // 保持 per-session 隔离; 去重键 = sid + 回复正文 hash(前200字+长度)。
+  const seenReply = new Set()
+  const deduped = []
+  for (const r of records) {
+    const key = r.sid + '|' + (r.replyHash ?? '')
+    if (seenReply.has(key)) continue
+    seenReply.add(key)
+    deduped.push(r)
+  }
+  const dupRemoved = records.length - deduped.length
+  records.length = 0
+  for (const r of deduped) records.push(r)
   const n = records.length
+
+  // 汇总（按步数，不按会话数——一个长会话能盖住几十个短会话）
   const cnt = { cited: 0, topic_only: 0, none: 0 }
   for (const r of records) cnt[r.level] += 1
   const byDay = new Map()
@@ -213,6 +246,7 @@ function main() {
   console.log(`可算采纳的步（回执带 items+cites）：${n}`)
   if (noArchive) console.log(`⚠️ 无会话存档而跳过的步：${noArchive}（存档缺失/已清理，非判定为未采纳）`)
   if (noAnchors) console.log(`ℹ️ 旧格式步（无 items，不计）：${noAnchors}`)
+  if (dupRemoved) console.log(`ℹ️ 同一回复去重（burst 注入只算一次）：-${dupRemoved} 步`)
   if (!n) {
     console.log('\n没有可算的步。新格式（C8a）上线后才有 items/cites；历史回执无法回溯计算——')
     console.log('这是设计边界，不是"采纳率为 0"。')
