@@ -144,7 +144,7 @@ test('① 写入带会话身份：user/assistant/tool 三路都打上 session �
   assert.equal(readCalls.length, 2, '写入预热一次、当前会话 assemble 再发起一次语义召回')
   const knowledgeRead = readCalls[readCalls.length - 1]!
   assert.equal(knowledgeRead.extra['session'], undefined, '跨会话 knowledge 路径不携带 session 过滤')
-  assert.equal(knowledgeRead.extra['k'], 4, '召回条数取 autoRecallLimit')
+  assert.equal(knowledgeRead.extra['k'], 4, '召回条数取 autoRecallLimit（合并后 k 与 autoRecallLimit 同口径，原 10 是旧 limit=10 时代的同口径值）')
   assert.equal(knowledgeRead.extra['layer'], 'knowledge', '跨会话路径只查询明确共享的 knowledge 层')
 })
 
@@ -234,8 +234,8 @@ test('⑦ 教训召回限定 knowledge 层：查询词是刚落盘的同一句�
 
   const knowledgeRead = readCalls.find((c) => c.extra['layer'] === 'knowledge')
   assert.ok(knowledgeRead, '应发起 layer=knowledge 的语义召回')
-  assert.deepEqual(knowledgeRead!.extra, { k: 10, layer: 'knowledge' },
-    'cg(op=read) 必须显式带 layer：缺省搜全部层会返回用户原话的自匹配回声')
+  assert.deepEqual(knowledgeRead!.extra, { k: 4, layer: 'knowledge' },
+    'cg(op=read) 必须显式带 layer：缺省搜全部层会返回用户原话的自匹配回声（k 与 autoRecallLimit 同口径，合并后 limit=4）')
   const block = a.contexts.find((c) => c.name === 'lingshu:knowledge-recall')
   assert.ok(block, '应注入【灵枢交易教训】块')
   assert.ok(block.text.includes('下单前先核对交易时段'), '应召回 knowledge 层教训')

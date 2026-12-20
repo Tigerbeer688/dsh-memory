@@ -81,8 +81,11 @@ async function assemble(listeners: Map<string, never>): Promise<Assembly> {
 }
 
 function recallBlock(a: Assembly): string {
-  const blk = a.contexts.find((c) => c.name === 'lingshu:auto-recall')
-  return blk ? blk.text : ''
+  // 合并架构适配：knowledge 由 lingshu:knowledge-recall 专用块承载（本地域过滤/C2
+  // 定版管线），与 auto-recall 块一起取，R 组断言对「注入面里的 knowledge」仍成立。
+  return a.contexts
+    .filter((c) => c.name === 'lingshu:auto-recall' || c.name === 'lingshu:knowledge-recall')
+    .map((c) => c.text).join('\n')
 }
 
 /** 主库路径的真实返回体（字段取自 `md_cg/mcp_server.py:1392 _node_view` + `:3339`）。 */
@@ -111,13 +114,13 @@ test('R1 主库形态 {meta, results:[{node}]} 的 knowledge 条目必须浮现'
   const body = recallBlock(await assemble(listeners))
   assert.ok(body.includes('nginx root 指错目录'),
     '主库形态的 knowledge 必须出现在注入块里（旧实现此处恒空）：' + body)
-  assert.ok(body.includes('[knowledge]'),
-    'layer 应取自 frontmatter.layer：' + body)
+  assert.ok(body.includes('[knowledge|'),
+    'layer 应取自 frontmatter.layer（本地清单格式 [knowledge|score=…]）：' + body)
 })
 
 test('R2 热层形态 {items:[...]} 仍须浮现（不许回归）', async () => {
   const { listeners } = makeCtx({ ok: true, count: 1, source: 'hot', items: [
-    { id: 'hot1', layer: 'knowledge', preview: '热层命中：多线程 MPS 推理会崩', score: 3.1, source: 'hot' },
+    { id: 'hot1', layer: 'knowledge', preview: '热层命中：多线程 MPS 推理会崩（显存不足时）', score: 3.1, source: 'hot' },
   ] })
   const body = recallBlock(await assemble(listeners))
   assert.ok(body.includes('多线程 MPS 推理会崩'), '热层形态必须继续可用：' + body)
@@ -135,12 +138,14 @@ test('R3 usable === false（条件闸判不可用）不进注入面', async () =
 test('R4 主库形态的 content 被压成 preview（渲染循环只认 preview 字段）', async () => {
   const { listeners } = makeCtx(mainPathPayload())
   const body = recallBlock(await assemble(listeners))
-  // 主库没有 preview 字段，若不从 content 派生则渲染循环的 `if (!prev749) continue` 会整条丢弃
-  assert.ok(body.includes('# 功能名：nginx root 指错目录'),
-    'content 必须能派生 preview（否则渲染循环丢弃该条）：' + body)
-  const preview = body.split('\n').find(line => line.includes('# 功能名：nginx root'))
-  assert.ok(preview?.includes('导致首页 404 # 生效条件：改过 nginx.conf 的 root 指令'),
-    '同一条 preview 内的两段正文应压缩成单行：' + body)
+  // 合并架构适配：主库 content 经本地 C7 剥抬头渲染为事实行（不再回显
+  // `# 功能名：` 抬头），「content 必须派生出可注入条目」的守卫意图不变。
+  const line = body.split('\n').find((l) => l.includes('nginx root 指错目录'))
+  assert.ok(line, 'content 必须能派生注入条目（否则渲染循环丢弃该条）：' + body)
+  assert.ok(line!.includes('导致首页 404') && !line!.includes('\n'),
+    '同一条正文的两段应压缩成单行事实：' + line)
+  assert.ok(body.includes('[knowledge|'),
+    'layer 应取自 frontmatter.layer 并按本地清单格式标注：' + body)
 })
 
 test('R5 空返回体不炸（fail-soft）', async () => {

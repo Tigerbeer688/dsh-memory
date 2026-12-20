@@ -1476,14 +1476,15 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
             // 覆盖渲染文本本身即纯凭据（无前缀）的形态。
             const recallBody = desensitize(evidenceText === undefined ? truncateSafe(text, RECALL_MAX_CHARS) : text)   // issue #762
             // issue #739：同一批记忆每轮原样重贴会诱发整段复述 => 块级去重/增量。
-            const _rb = deltaBlock(prevInjected(sid, 'auto-recall'), recallBody || '', '【灵枢最近记忆】')
+            // （合并适配：fmt 标记进 label——deltaBlock 的 full/stub 都自带标题行，
+            // 外层再包一层会多出一行正文，破坏行解析契约。）
+            const _rb = deltaBlock(prevInjected(sid, 'auto-recall'), recallBody || '', `【灵枢最近记忆】〔${INJECT_STAMP}〕`)
             if (_rb.mode !== 'stub') noteInjected(sid, 'auto-recall', recallBody || '')
             const recallOut = _rb.text
             if (recallOut) {
               assembly.contexts.push({
                 name: 'lingshu:auto-recall',
-                text: escapePromptBraces(renderUntrustedMemoryBlock(
-                  `【灵枢最近记忆】〔${INJECT_STAMP}〕\n${recallOut}`)),
+                text: escapePromptBraces(renderUntrustedMemoryBlock(recallOut)),
               })
             }
           }
@@ -1494,12 +1495,11 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               if (idText) {
                 // issue #739：身份锚点天然每轮相同（实测属「稳定核心+每轮重贴」形态）
                 // => 逐轮相同就只贴占位，保留「有这块」的信号，去掉复述原料。
-                const _ib = deltaBlock(prevInjected(sid, 'identity'), idText, '【灵枢身份锚点】（self/anchor 层，独立预算）')
+                const _ib = deltaBlock(prevInjected(sid, 'identity'), idText, `【灵枢身份锚点】〔${INJECT_STAMP}〕（self/anchor 层，独立预算）`)
                 if (_ib.mode !== 'stub') noteInjected(sid, 'identity', idText)
                 assembly.contexts.push({
                   name: 'lingshu:identity-anchor',
-                  text: escapePromptBraces(renderUntrustedMemoryBlock(
-                    `【灵枢身份锚点】〔${INJECT_STAMP}〕\n${_ib.text}`)),
+                  text: escapePromptBraces(renderUntrustedMemoryBlock(_ib.text)),
                 })
               } else {
                 // issue #715（静默失效）：此前「开关开了但块从不出现」与「库里确实没有
@@ -1530,11 +1530,12 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               // ——被静默丢弃、semantic 从未参与召回（A/B 逐位相同）。契约由
               // test/recall-params-contract.test.ts 钉死，传未声明参数即红。
               const query = lastUserMsg.slice(0, 80) + ' 教训 经验 错误'
-              // k=10（评估优化③）：与 autoRecallLimit 同口径；code_/doc_ 已
-              // 服务端归档（不再进候选），k=10 全是 mem 教训，选 5 足够。
-              // _access.log 曾因 k=16 出现批次 avg 13.8 > limit 10 超限。
-              const kr = await graph.read(query, { k: 10, layer: 'knowledge' })
-              const kItems = (kr && Array.isArray((kr as any).pack)) ? (kr as any).pack : (kr && Array.isArray((kr as any).results)) ? (kr as any).results : (Array.isArray(kr) ? kr : [])
+              // k=recallLimit（合并适配）：与 autoRecallLimit 同口径（原硬编码 10 是
+              // 旧 autoRecallLimit=10 时代的同口径值；上游 #749 的跨会话知识读同样
+              // 取 recallLimit——两条知识通路合并后统一以该参数驱动）。
+              const kr = await graph.read(query, { k: recallLimit, layer: 'knowledge' })
+              const kRows = (kr && Array.isArray((kr as any).pack)) ? (kr as any).pack : (kr && Array.isArray((kr as any).results)) ? (kr as any).results : (kr && Array.isArray((kr as any).items)) ? (kr as any).items : (Array.isArray(kr) ? kr : [])
+              const kItems = kRows
               ctx.logger.info(`dsh-memory: knowledge-recall(query="${query.slice(0, 40)}") 返回 ${kItems.length} 条`)
               // 候选策略（与 lib 同步，重编译以 src 为准）：排除 code_/doc_ 节点（knowledge 层
               // 716/58 条是源码 JSDoc 与本地文档仓，通用词易命中并霸占注入位，交易教训是 mem_*）；
@@ -1584,7 +1585,8 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               const KNOWLEDGE_MAX_CHARS = 1200
               const candidates: KnowledgeCandidate[] = []
               for (const r of kItems as any[]) {
-                const content = String((r && r.content) || (r && r.node && r.node.content) || '')
+                const content = String((r && r.content) || (r && r.node && r.node.content)
+                  || (r && r.preview) || (r && r.node && r.node.preview) || '')
                 const fm = (r && r.node && r.node.frontmatter) || {}
                 const idRaw = String((r && r.id) || (r && r.node && r.node.id) || '')
                 const nid = (idRaw.replace(/\\/g, '/').split('/').pop() || '').replace(/\.md$/, '')
@@ -1597,6 +1599,9 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                   .trim()
                   .slice(0, 200)
                 if (nid.startsWith('code_') || nid.startsWith('doc_')) continue
+                // 条件闸判不可用（issue #722，上游 #749 同口径）：usable === false 不进注入面
+                const usable = (r as any)?.usable ?? (r as any)?.node?.usable
+                if (usable === false) continue
                 // 日志节点黑名单：正文含「## yyyy-mm-dd」日志段的节点不注入，
                 // 但**已确认教训（correction）先放行**——日期段落里混着 2 条真教训，
                 // 按内容匹配必须先豁免，否则误杀。旧版对 preview 头部做
@@ -1723,9 +1728,11 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
               }
               }
               if (kText) {
+                // issue #354 [P1-14] 同族（合并适配）：教训块也是注入面，正文同样过脱敏——
+                // 库内原文不得因写入侧开关缺席而回显进模型上下文。
                 assembly.contexts.push({
                   name: 'lingshu:knowledge-recall',
-                  text: escapePromptBraces(`【灵枢交易教训——分析前必须逐条对照：命中任何一条，结论必须体现该教训或明确写出为何不适用】〔${INJECT_STAMP}〕\n${kText}`),
+                  text: escapePromptBraces(`【灵枢交易教训——分析前必须逐条对照：命中任何一条，结论必须体现该教训或明确写出为何不适用】〔${INJECT_STAMP}〕\n${desensitize(kText)}`),
                 })
               }
             } catch (e: any) { ctx.logger.warn(`dsh-memory: knowledge-recall 失败: ${e.message}`) }
@@ -1812,13 +1819,13 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                   // issue #739：窗口每轮都是「最近 N 轮」，轮间大量重叠 => 只贴增量。
                   // 前缀关系成立时只注入新增部分；不成立（被改写/截断）回 full；
                   // 逐字相同则贴一行占位，不再重贴正文。
-                  const _wb = deltaBlock(prevInjected(sid, 'window'), winSafe || '', '【本会话近期对话】')
+                  // （合并适配：fmt 标记进 label，理由同上方 auto-recall 块。）
+                  const _wb = deltaBlock(prevInjected(sid, 'window'), winSafe || '', `【本会话近期对话】〔${INJECT_STAMP}〕`)
                   if (_wb.mode !== 'stub') noteInjected(sid, 'window', winSafe || '')
                   if (_wb.text) {
                     assembly.contexts.push({
                       name: 'lingshu:session-window',
-                      text: escapePromptBraces(renderUntrustedMemoryBlock(
-                        `【本会话近期对话】〔${INJECT_STAMP}〕\n${_wb.text}`)),
+                      text: escapePromptBraces(renderUntrustedMemoryBlock(_wb.text)),
                     })
                   }
                 }

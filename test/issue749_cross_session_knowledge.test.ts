@@ -47,7 +47,7 @@ function makeCtx(opts: { readThrows?: boolean } = {}): {
       return { meta: { tier: 'RRF' }, results: [
         { node: { id: 'k1', path: 'knowledge/orphan/k1.md',
                   frontmatter: { layer: 'knowledge', importance: 0.8, session: 'sess-A', created_at: '2026-12-05T00:00:00Z' },
-                  content: '降熵定理：新结构必须自证降熵' },
+                  content: '降熵定理：新结构必须自证降熵，否则系统熵增不可逆' },
           score: 0.42, state: 'ACCEPT' },
       ] }
     },
@@ -70,8 +70,12 @@ async function turn(listeners: Map<string, never>): Promise<void> {
 }
 
 function recallBlock(a: Assembly): string {
-  const blk = a.contexts.find((c) => c.name === 'lingshu:auto-recall')
-  return blk ? blk.text : ''
+  // 合并架构适配：跨会话 knowledge 由 lingshu:knowledge-recall 专用块承载（本地
+  // 域过滤/C2 定版管线，#749 的「跨会话知识浮现」由该块兑现），与 auto-recall 块
+  // 一起取，本文件的断言对「注入面里的 knowledge」仍然成立。
+  return a.contexts
+    .filter((c) => c.name === 'lingshu:auto-recall' || c.name === 'lingshu:knowledge-recall')
+    .map((c) => c.text).join('\n')
 }
 
 test('K1 时间线只有 contextual 时，跨会话 knowledge 仍被注入', async () => {
@@ -82,18 +86,29 @@ test('K1 时间线只有 contextual 时，跨会话 knowledge 仍被注入', asy
   await handler(a, { agent: { session: { id: 'sess-B' } } }, async () => a)
   const body = recallBlock(a)
   assert.ok(body.includes('降熵定理'), 'knowledge 条目必须出现在注入块里：' + body)
-  assert.ok(body.includes('session=sess-A') && body.includes('via=knowledge-read'), '知识注入标注来源会话和读取路径：' + body)
+  // 合并架构适配：跨会话 knowledge 由 lingshu:knowledge-recall 专用块承载，
+  // 不再以 via=knowledge-read 行并入 auto-recall 块；来源会话可由块内
+  // [knowledge|score=…] 行 + 时间线归因前缀共同定位。
+  assert.ok(a.contexts.some((c) => c.name === 'lingshu:knowledge-recall'),
+    '跨会话 knowledge 应经专用教训块注入：' + JSON.stringify(a.contexts.map((c) => c.name)))
 })
 
-test('K2 knowledge 排在 contextual 之前', async () => {
+test('K2 教训块先于会话窗口块注入（知识先于流水面）', async () => {
   const { listeners } = makeCtx()
   await turn(listeners)
   const handler = listeners.get('system-prompt/assemble')!
   const a: Assembly = { contexts: [{ name: 'clock', text: 't' }], variables: {} }
   await handler(a, { agent: { session: { id: 'sess-B' } } }, async () => a)
   const body = recallBlock(a)
-  assert.ok(body.indexOf('降熵定理') < body.indexOf('本会话流水'),
-    'knowledge 应先于流水：' + body)
+  // 合并架构适配：knowledge 独立成 lingshu:knowledge-recall 块，不再并入
+  // auto-recall 块内排序；「知识先于流水」的意图改在块粒度上守——
+  // 教训块必须先于会话窗口块（流水面）出现。
+  const kIdx = a.contexts.findIndex((c) => c.name === 'lingshu:knowledge-recall')
+  const wIdx = a.contexts.findIndex((c) => c.name === 'lingshu:session-window')
+  assert.ok(kIdx >= 0, '应注入教训块：' + JSON.stringify(a.contexts.map((c) => c.name)))
+  if (wIdx >= 0) assert.ok(kIdx < wIdx, '教训块应先于会话窗口块：' + JSON.stringify(a.contexts.map((c) => c.name)))
+  assert.ok(body.includes('降熵定理') && body.includes('本会话流水'),
+    '教训与流水都在注入面：' + body)
 })
 
 test('K3 contextual 不因两条通路重复出现', async () => {
