@@ -318,13 +318,16 @@ def g_p():
         with _mode("confirm"):
             o1 = pipe.execute(cg, {"content_kind": "text", "content": PLAIN % "对拍",
                                    "layer": "knowledge", "node_id": "p_a1"})
+            # 等待前一次提交的异步索引落盘；切档观测区间内仍比较全部文件。
+            cg.flush()
             fp_run = _fingerprint(cg.root)
         with _mode(second):
             fp_sw = _fingerprint(cg.root)
             ok(fp_run == fp_sw,
                "P 切档本身零写入：库盘面指纹跨 confirm→%s 切换逐位相同"
                "（%d 文件）" % (second, len(fp_run)),
-               sorted(set(fp_run) ^ set(fp_sw))[:4])
+               sorted(k for k in set(fp_run) | set(fp_sw)
+                      if fp_run.get(k) != fp_sw.get(k))[:4])
             ok(autonomy_modes.mode() == second,
                "P 切档锚不空转：切到 %s 后 mode() 读回 %s（命中控值）"
                % (second, second), autonomy_modes.mode())
@@ -358,6 +361,7 @@ def g_p():
             r1 = mod.recalc(cg, apply=True, min_delta=0.0001, **kw)
             fm1 = _strip(dict((cg.get("pe_1") or {}).get("frontmatter") or {}))
             rb = mod.rollback(cg)           # 既有回滚（设计 §四 第 4 条）
+        cg.flush()  # 回滚/重算的在途索引先完成，再观察纯切档。
         fp_run = _fingerprint(cg.root)
         with _mode("full"):
             fp_sw = _fingerprint(cg.root)
@@ -408,6 +412,17 @@ from md_cg import mcp_server                                              # noqa
 from md_cg.mdcos import MdCGOS                                            # noqa: E402
 
 ENV = am.AUTONOMY_ENV_KEYS["mode"]
+
+# fix（full_D 跨分钟时间泄漏，2026-10-31）：`aggregate_line` 默认把**墙钟分钟**写进
+# 聚合行（`- 【聚合 MM-DD HH:MM】…`）。`full_B` 比正文 ⇒ `_AGG_RE.sub("【聚合 <ts>】")`
+# 掩码生效；但 `full_D` 比的是 `tombstone = _sig(content, 16)`——**哈希在掩码之前算好**，
+# 掩码对它无能为力。两个子进程（cur/head）只要跨过分钟边界，就必然 14 SAME / 1 DIFF，
+# 且只有 `full_D` 红。这里注入固定 stamp 消除泄漏；先例：`test_b3_merge_keeps_content.py`
+# 同用 `setattr(forgetting, aggregate_line, ...)`。
+_agg_orig = forgetting.aggregate_line
+def _agg_fixed(body, content, stamp=None):
+    return _agg_orig(body, content, stamp="01-01 00:00")
+forgetting.aggregate_line = _agg_fixed
 VOL = ("t", "created_at", "last_access", "time_window", "last_merge_at",
        "batch", "note", "elapsed_ms", "updated_at")
 AGG = re.compile(r"【聚合 [^】]*】")
@@ -639,7 +654,14 @@ _NEG_INJECT = ('    dec = _am.decide(action)\n'
 #: 仍逐位对拍**——有意的扩展不误报成 DIFF，真行为差异也不因归一化被漏掉；
 #: 新键另以「在场」断言钉住（删新键让对拍变绿 ⇒ 该断言转红）。同步口径
 #: 2026-10-03，与「守卫随实现同批同步」惯例一致（issue52 批同款先例）。
-_KNOWN_EXT_KEYS = ("kept", "truncated")
+_KNOWN_EXT_KEYS = ("kept", "truncated", "scope_layers")
+
+#: issue #677 P2（索引落盘异步化）批的**已知有意变更**：写提交边界
+#: `writepipe._commit_visibility` 起在写链 out 里如实标注 `index_flush`
+#: （"async" = 索引派生物未保证已落盘 / "sync" = 关闸后的同步面）。Q 组据此
+#: **定向**归一化（只剔这一个键，旧键仍逐位对拍），并另以「在场」断言钉住——
+#: 删该键让对拍变绿 ⇒ 该断言转红（与 cons200 批同款口径）。
+_KNOWN_WRITE_MARK_KEYS = ("index_flush",)
 
 #: 本批（#109 后续 · 协议形状补齐）的**已知有意变更**：`mdcos` 的 **forget 自治出口**
 #: （带 `deleted` 键的两条分支）补齐协议必需键 `committed`/`verdict`
@@ -659,6 +681,10 @@ def _norm_known_ext(item):
             cvd.pop(k, None)
     if isinstance(out, dict) and "deleted" in out:
         for k in _KNOWN_AUTONOMY_KEYS:
+            out.pop(k, None)
+    # issue #677 P2：写链 out 的落盘时机标记（有意新增，见 _KNOWN_WRITE_MARK_KEYS）
+    if isinstance(out, dict):
+        for k in _KNOWN_WRITE_MARK_KEYS:
             out.pop(k, None)
     return it
 
@@ -701,7 +727,8 @@ def g_q():
                  if isinstance(cur["items"][n].get("out"), dict)
                  and isinstance(cur["items"][n]["out"].get("consistency"), dict)]
     ok(bool(cvd_names) and all(
-        {"kept", "truncated"} <= set(cur["items"][n]["out"]["consistency"])
+        {"kept", "truncated", "scope_layers"}
+        <= set(cur["items"][n]["out"]["consistency"])
         for n in cvd_names),
        "Q 已知扩展在场：写链 out 的 consistency 读数（%s）均含本批新增键 "
        "kept/truncated（cons200 契约面；归一化只豁免这两键，旧键仍逐位对拍）"
@@ -715,6 +742,18 @@ def g_q():
        "Q 已知扩展在场：mdcos forget 自治出口（%s）均含本批补齐的协议必需键 "
        "committed/verdict（归一化只豁免这两键，旧键仍逐位对拍）"
        % "、".join(_aut_names), _aut_names)
+    # 写动词面（含 plan 档出单）才经 `writepipe._commit_visibility`；forget 面
+    # （`deleted` 出口）走 mdcos 自己的路径，不在本标记的覆盖面内——口径按
+    # 「走没走写提交边界」分，不按「有没有 committed」分。
+    _mark_names = [n for n in names
+                   if isinstance(cur["items"][n].get("out"), dict)
+                   and "committed" in cur["items"][n]["out"]
+                   and "deleted" not in cur["items"][n]["out"]]
+    ok(bool(_mark_names) and all(
+        set(_KNOWN_WRITE_MARK_KEYS) <= set(cur["items"][n]["out"])
+        for n in _mark_names),
+       "Q 已知扩展在场：写链落盘出口（%s）均带 index_flush 标记（issue #677 P2；"
+       "归一化只豁免该键，旧键仍逐位对拍）" % "、".join(_mark_names), _mark_names)
     ok(len(names) >= 10,
        "Q 对拍项覆盖：A/E 全线（A_add/plg_A/E_weights/E_fresh）+ full 档全线"
        "（full_A/full_C/full_B/full_D/full_E_weights/full_E_fresh）+ 矩阵/缺省/"
@@ -1136,13 +1175,11 @@ _SRC_MUTATIONS = (
     # 红 2（实测 2026-10-03）：P2 weights 的读数对拍 + 落盘 fm 对拍。
     ("E 面被档位闸阻塞（weights.recalc 按档名分叉）", "mod",
      weights, "recalc",
-     '    nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}\n'
-     '    indeg = coverage_index(cg)',
+     '    _all = dict((getattr(cg, "index", None) or {}).get("nodes") or {})\n',
      '    from . import autonomy_modes as _am\n'
      '    if _am.mode() == "full":\n'
      '        return {"ok": False, "error": "mode_blocked"}\n'
-     '    nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}\n'
-     '    indeg = coverage_index(cg)', 2),
+     '    _all = dict((getattr(cg, "index", None) or {}).get("nodes") or {})\n', 2),
     # ⑧ 补强批次 v1.2·U2——**空池注入**（复核探针形态）：守卫的字节读取单点
     #    `_bytes` 恒返回空字节 ⇒ 一切「逐字节比对前像」的合取项两侧皆空。
     #    U2 收口前（复核探针实测「R 组红 3 / 绿 30」）：R1-逐字节与 R3-节点复位

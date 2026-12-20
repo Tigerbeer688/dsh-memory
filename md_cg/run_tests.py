@@ -68,6 +68,34 @@ _LOG_DIR = os.environ.get("MDCG_TESTLOG_DIR") or os.path.join(
     "run_%d_%d_%s" % (os.getpid(), int(time.time()), os.urandom(3).hex()))
 
 
+#: 会话类 env 剔除名单（issue #196 / #198，2026-10-13）。宿主/部署侧注入会话 id 时，
+#: md_cg/stg.py::_view_session 的 env 权威分支会把守卫夹具声明的会话改写成 env 值，
+#: 同一守卫在「有 env 的开发机」上红、在干净 CI 上绿，属假红。上游 scripts/run_tests.py
+#: 已有同口径剔除（同名单同日期），而 README 指定的包内入口 python -m md_cg.run_tests
+#: 跑同一批守卫——本文件补同口径，避免两条入口对同一守卫给出相反结论。
+#: env 权威本身是 issue #128 的刻意设计，本条不改变产品行为，只在测试环境剔除。
+_SESSION_ENV_STRIP = ("MDCG_SESSION", "DSH_SESSION_ID", "DSH_SESSION",
+                      # issue #1011 附带（2026-11-22 实测）：`MDCG_TICK_HOOK` 是**运维注入**，
+                      # 常驻循环每档 tick 都会起一个 `python <hook> --tick <name>` 子进程（实测
+                      # 约 0.5 s）⇒ 0.05 s 级间隔的节奏类守卫（p41 演化巡检 / sustain_bounded /
+                      # p14 / p15 / heartbeat_ledger）被拖成「只跑过 beat 一档」而判红。
+                      # 那是宿主机 env 的副作用，不是被测行为：剔除后五条全部转绿（逐条实测）。
+                      # 需要外钩的守卫自己显式设 env（仓内现无这样的用例）。
+                      "MDCG_TICK_HOOK")
+_STRIP_UPPER = frozenset(_k.upper() for _k in _SESSION_ENV_STRIP)
+
+
+def _test_env() -> dict:
+    """子进程环境：UTF-8 自保证 + 剔除宿主会话变量（不修改 os.environ 本身）。"""
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    for _k in [k for k in env if k.upper() in _STRIP_UPPER]:
+        env.pop(_k, None)
+    # 与 scripts/run_tests.py 同口径：写入闸生产默认 enforce，测试跑道缺省 warn，
+    # 避免大量直写 knowledge/structural/self 夹具被闸门误拦（闸门自身由专用守卫显式 enforce 测）。
+    env.setdefault("MDCG_WRITE_GATE", "warn")
+    return env
+
+
 def _discover():
     """返回 [(组名, 显示名, argv 候选列表)]；argv 依次尝试直到成功启动。"""
     out = []
@@ -102,7 +130,7 @@ def _discover():
 def _run_one(name, argvs, timeout):
     """跑一个用例；输出**重定向到文件**（不用管道——沙箱禁 CreatePipe）。"""
     os.makedirs(_LOG_DIR, exist_ok=True)
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env = _test_env()
     last = ""
     for argv in argvs:                    # -m 优先；No module named 时回退直跑
         log = os.path.join(_LOG_DIR, name.replace(".", "_") + ".log")
@@ -156,6 +184,20 @@ def _dep_mdroot():
             "空壳目录不算依赖就绪）")
 
 
+def _dep_hive():
+    """hive 二进依赖：`hive/target/release/hive`（Windows 为 hive.exe）须已 cargo build。
+
+    缺件时这 5 条用例原本直接 FAIL（A0 前置判据处断言二进制存在），
+    于任何新 worktree / 新机器首跑都呈「假红」——与「能力缺失要标注、
+    不伪造健康结论」的口径相反（2026-11-23 复核 #1013 时实测）。
+    """
+    exe = os.path.join(_REPO, "hive", "target", "release",
+                       "hive.exe" if os.name == "nt" else "hive")
+    return (None if os.path.isfile(exe)
+            else "缺 hive 二进制 hive/target/release/hive"
+                 "（先在 hive/ 下 cargo build --release，或用 HIVE_EXE 指向可用二进制）")
+
+
 # 裸 clone 环境 SKIP 探测（2026-09-14 外部复核建议 #3）：
 # 依赖 gitignored 本地数据或特定平台的测试，依赖缺失时标 SKIP（附原因）
 # 不计入失败——避免裸 clone 用户第一眼看到虚假 FAIL（复核实测 83/87 根因）。
@@ -163,6 +205,11 @@ _SKIPS = {
     "md_cg.test_p44_md_whitebox": _dep_db,
     "md_cg.test_md_access_parity": _dep_db,
     "md_cg.test_wisdom_md_store": _dep_mdroot,
+    "hive.test_h6_mcp_depends_on": _dep_hive,
+    "hive.test_orch": _dep_hive,
+    "hive.test_result_anchor_chain": _dep_hive,
+    "hive.test_id_contract_v2": _dep_hive,
+    "hive.test_job_id_segment_dot": _dep_hive,
     "swarm.tests.test_swarm_fault": (
         lambda: None if os.name == "nt"
         else "Windows 专用（powershell/taskkill）"),
@@ -192,11 +239,29 @@ def main(argv=None):
     groups = set(args.group or ()) or set(_known)
     targets = [(g, n, a) for g, n, a in _discover()
                if g in groups and (not args.k or args.k in n)]
+    # 零选中判定只算一次：--list 与执行路径都要用，两处各自判空会出现两份判断
+    #（形态漂移风险，也被守卫 E2 钉住）。
+    _no_targets = not targets
     if args.list:
         for g, n, _a in targets:
             print(f"{g:<9}{n}")
         print(f"共 {len(targets)} 个")
+        # --list 是「查看有什么」，零选中给 0，但**必须说明原因**，否则用户看到
+        # 「共 0 个」会以为自己拼对了而仓库里真的没有目标（静默缩面）。
+        if _no_targets:
+            print("无匹配目标：group=%s -k=%r —— 请检查选择器拼写"
+                  % (sorted(groups), args.k), flush=True)
         return 0
+
+    # 零选中不得返回 0（与 scripts/run_tests.py 的 #1910 门同口径，2026-11-08 补齐）：
+    # 本模块是**出货包入口**（安装态没有 scripts/，用户只能 `python -m md_cg.run_tests`），
+    # 此前只有 scripts/ 版修过零选中，包内版漏改 ⇒ 安装态用户拼错选择器会看到
+    # `SUMMARY 0/0 通过` + rc=0 的假绿。rc=2 与 scripts 版语义保持一致。
+    if not targets:
+        print("无匹配目标：group=%s -k=%r —— 拒绝以 0/0「通过」收场"
+              "（1_ai 会话报告的假绿缺陷（跨仓 #1910））" % (sorted(groups), args.k),
+              flush=True)
+        return 0 if args.list else 2
 
     # SKIP 探测：依赖缺失/平台不符的测试不执行（外部复核建议 #3，裸 clone 友好）
     skipped, runnable = [], []
@@ -222,12 +287,23 @@ def main(argv=None):
                 for ln in tail.splitlines()[-6:]:
                     print("      " + ln, flush=True)
 
-    print(f"\n===== SUMMARY {len(runnable) - len(bad)}/{len(runnable)} 通过，"
+    _passed = len(runnable) - len(bad)
+    print(f"\n===== SUMMARY {_passed}/{len(runnable)} 通过，"
           f"{len(skipped)} 跳过（依赖缺失/平台不符） =====")
     print(f"逐用例日志：{_LOG_DIR}")
     if bad:
         print("失败：" + ", ".join(bad))
         return 1
+    # 全跳过不得以「通过」收场（2026-11-08，与 scripts/run_tests.py 同口径）：
+    # 目标选中了却一条都没真跑 ⇒ 没验到任何东西，不能报绿。rc=3 与之保持一致
+    # （rc=2 已被本仓占为「有跳过 / 零选中」语义）。
+    # 注：本模块的 _run_one 不识别模块内 SKIP（无 issue #284 那条路径），故只看 skipped。
+    if _passed == 0 and skipped:
+        print("全部跳过：%d 个目标无一真正执行（%d 依赖/平台跳过）"
+              % (len(skipped), len(skipped)), flush=True)
+        print("拒绝以 0 执行「通过」收场（与 #1910 零选中、#284 SKIP 冒充 PASS 同族）。",
+              flush=True)
+        return 3
     return 0
 
 

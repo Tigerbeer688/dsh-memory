@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import os
 import sys
 
@@ -46,8 +47,10 @@ SIX = ("# 功能名：t\n# 生效条件：t\n# 子功能：t\n# 执行：t\n"
        "# 验证方式：t\n# 不适用条件：t\n")
 
 POLICY = os.path.join(REPO, "data", "policy.json")
-RULE7_IDX = 6
-RULE12_IDX = 11
+# v0.9.0：policy.forbidden 由 12 条增为 13 条（#557 R1 在 password 族之前插入 app_secret 条目），
+# 两个锚点随规则身份右移一位；身份仍由 _anchor_preflight 逐条内容断言（不是只靠序号）。
+RULE7_IDX = 7
+RULE12_IDX = 12
 # 注意：本文件源码里写 \\s / \\t，Python 解析后为 \s / \t（与 policy.json 解码后同形）
 OLD_SEP = "\\s*[:=：]\\s*"
 NEW_SEP = "(?:\\s*[:=：]\\s*|[ \\t]+)"
@@ -86,9 +89,17 @@ def _anchor_preflight():
     if len(forb) <= RULE12_IDX:
         print("ANCHOR-MISS: forbidden 条数不足（%d）" % len(forb))
         sys.exit(2)
-    if NEW_SEP not in forb[RULE7_IDX]:
-        print("ANCHOR-MISS: 第 7 条缺新分隔段")
-        print("  期望含 = %r" % NEW_SEP)
+    # 判据是**能力**、不是字面量：第 7 条须能命中「横空白分隔」形态。
+    # 2026-10-19：#557 R1 把第 7/12 条重写为 `[\s]*[:=：]?[\s]*…`（覆盖更宽，
+    # 横空白形态仍在），字面量 `(?:\s*[:=：]\s*|[ 	]+)` 不再逐字存在——按字面量钉
+    # 会把「能力仍在」误判成锚点缺失（实测 ANCHOR-MISS exit 2）。
+    try:
+        _re7 = re.compile(forb[RULE7_IDX])
+    except re.error as exc:
+        print("ANCHOR-MISS: 第 7 条不是可编译正则：%s" % exc)
+        sys.exit(2)
+    if not _re7.search("我的密码 abc123456"):
+        print("ANCHOR-MISS: 第 7 条不再命中「横空白分隔」形态（能力面锚点）")
         print("  盘上实读 = %r" % forb[RULE7_IDX])
         sys.exit(2)
     if "是|为|等于|is" not in forb[RULE12_IDX]:
@@ -105,7 +116,10 @@ def _cases(rules):
         out.append((name, bool(ok), detail))
 
     forb = rules.get("forbidden") or []
-    add("G5 禁表可加载且条数=12", len(forb) == 12, "n=%d" % len(forb))
+    add("G5 禁表可加载且条数=13", len(forb) == 13, "n=%d" % len(forb))
+    add("G5b password 族恰两条（身份不随序号漂移）",
+        len([r for r in forb if "password" in r]) == 2,
+        "n=%d" % len([r for r in forb if "password" in r]))
 
     for name, tail in (("是形态·中文", "我的密码是abc123456"),
                        ("is形态·英文", "the password is abc123456"),
@@ -156,8 +170,12 @@ def _cases(rules):
     add("G8 如实边界·换行分隔 ⇒ ACCEPT（有意不收：跨行匹配易误伤）",
         _verdict(rules, _nl) == "ACCEPT", str(_verdict(rules, _nl)))
     _short = "密码 abc12345"
-    add("G8 如实边界·值尾长不足 ⇒ ACCEPT（值侧未动，宁漏勿伤）",
-        _verdict(rules, _short) == "ACCEPT", str(_verdict(rules, _short)))
+    # 2026-10-19 契约更新（#557 R1，1a3a6db8）：值侧由
+    # `[A-Za-z0-9_\-]*\d[A-Za-z0-9_\-]{5,}` 放宽为「≥6 字符且含数字/符号」
+    # （为支持引号包裹与含符号口令），故「密码 abc12345」（8 字符含数字）现在是
+    # **凭据形态** ⇒ REJECT。原断言「值尾长不足 ⇒ ACCEPT」钉的是放宽前的值侧。
+    add("G8 值侧随 #557 R1 放宽 ⇒ REJECT（≥6 字符且含数字/符号即凭据形态）",
+        _verdict(rules, _short) == "REJECT", str(_verdict(rules, _short)))
     return out
 
 

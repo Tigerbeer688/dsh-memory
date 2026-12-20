@@ -1,0 +1,41 @@
+{
+    "version": "1.0.0",
+    "files": [
+        {
+            "path": "web/index.html",
+            "sha256": "F590DD7F091353E69CC388BB97430664DC152DB68D37B2CB188B743F17A61EFE"
+        },
+        {
+            "path": "web/app.js",
+            "sha256": "A289A57038F410C5AC351ABA9C8248F7BCBFCC23AF39FD4B5529952BB8C92763"
+        },
+        {
+            "path": "web/style.css",
+            "sha256": "DE22E504DEE4732EC12BA68DE3A59A4E45A6484EA61131E4C6CEE277F91BD37D"
+        },
+        {
+            "path": "web/entry.js",
+            "sha256": "E5B602282EABCDFFE207065B113AC148E96DCF799D09009871C475546A7663A6"
+        },
+        {
+            "path": "web/client.js",
+            "sha256": "CF590CA7805A6B41DBC638729A46EE406FBB540ACC742B17DF4135326A07C5AB"
+        },
+        {
+            "path": "build-ui.mjs",
+            "sha256": "C40DB01D7CCCC5C25DBA8EA0AAA85C216E8FA77412599695999E49FD7B742E62"
+        },
+        {
+            "path": "src/lib/console_web.mjs",
+            "sha256": "136316514295D94AC8983C6E46174AB726980B625CF2A3C486CED28034536A96"
+        },
+        {
+            "path": "lib/lib/console_web.mjs",
+            "sha256": "136316514295D94AC8983C6E46174AB726980B625CF2A3C486CED28034536A96"
+        },
+        {
+            "path": "lib/client.js",
+            "sha256": "FD988B61DC88BE811477D13A6E30FC2A9260450A12741655DE8D3FBD56A2F456"
+        }
+    ]
+}

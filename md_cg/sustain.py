@@ -28,7 +28,7 @@
    早已具备，缺的是**驱动源**：没人周期性问「现在有多少该固化 / 该重算的候选」。
    `evolution_candidates()` 以**索引快照**为口径做只读盘点（零读节点文件、零写盘、
    确定性），并挂到常驻循环的 `_tick_evolve()` 上。纪律与 self-heal 一致且更严：
-     · 巡检恒只读，`auto_evolve=False`（默认）时**只记账不动库**；
+     · 巡检恒只读，`auto_evolve=False` 时**只记账不动库**（默认已改为 True，见 AUTO_DEFAULTS）；
      · 自愈只放行**确定性且可回滚**的动作（重要性重算，有 rollback）；
      · 依赖 LLM 的固化**永不自动跑**——巡检报出候选数，交人工另批。
 
@@ -53,6 +53,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -76,7 +78,8 @@ DEFAULT_TIDY_INTERVAL = 21600.0   # 整理巡检（contextual 同构组聚合）
 #: 顺序即 `SustainLoop._run()` 的执行序（单一真源：改档名/加点只改这里）。
 TICK_INTERVAL_ATTRS = (("beat", "beat_interval"), ("heal", "heal_interval"),
                        ("scrub", "scrub_interval"), ("evolve", "evolve_interval"),
-                       ("tidy", "tidy_interval"), ("sleep", "sleep_interval"))
+                       ("tidy", "tidy_interval"), ("sleep", "sleep_interval"),
+                       ("intent", "intent_interval"))
 #: 活体进度面的 stale 阈值下限（秒）——issue #63：某档 tick 运行超过
 #: `max(2×该档 interval, TICK_STALE_MIN_S)` 时，状态面显式给 `stale_tick`
 #: 告警。**只上报，不杀线程**（线程不可安全强杀；处置=人工重启常驻进程，
@@ -97,8 +100,8 @@ TICK_STALE_MIN_S = 1800.0
 # ——该动作确定性、永不删除节点、可逆可审计（见 `_tick_tidy` 说明），op 路径的
 # `False` 是唯一错位项。**opt-out：`MDCG_AUTO_TIDY=0`（env 路径）／显式传
 # `auto_tidy=false`（op 路径——显式入参仍优先于本表）。**
-AUTO_DEFAULTS = {"auto_heal": True, "auto_scrub": False,
-                 "auto_evolve": False, "auto_tidy": True}
+AUTO_DEFAULTS = {"auto_heal": True, "auto_scrub": True,
+                 "auto_evolve": True, "auto_tidy": True}
 #: 各 `auto_*` 的 env 覆盖键（env 路径入口照此读；即各档的 opt-out 名）。
 AUTO_ENVS = {"auto_heal": "MDCG_SUSTAIN_AUTOHEAL",
              "auto_scrub": "MDCG_AUTO_SCRUB",
@@ -192,7 +195,16 @@ def read_stamp(name: str, d: str = None):
         return None
     if not isinstance(rec, dict):
         return None
-    rec["age"] = max(0.0, time.time() - float(rec.get("ts") or 0))
+    # 契约（本函数文档串「不存在 / 损坏 → None」）：`ts` 非数值也算损坏。
+    # 修前 `float(rec.get("ts") or 0)` 只挡了假值（None/0/""），`ts="abc"` 这类
+    # **合法 JSON 里的非法值**会抛 ValueError 穿出本函数；而 peers() 在循环里
+    # 直接调本函数、无 try —— 一个坏戳会让**整个 peers() 失败**，同目录下所有
+    # 健康节点的状态一并丢失（实测：4 戳含 1 坏 → peers() 抛错；删坏戳 → 恢复 3 条）。
+    try:
+        ts = float(rec.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    rec["age"] = max(0.0, time.time() - ts)
     return rec
 
 
@@ -279,6 +291,13 @@ HEARTBEAT_GAP_THRESHOLD = 2.0 * DEFAULT_BEAT_INTERVAL
 #: 轮转自述行与心跳周期行的区分标记（统计只取 kind=="beat"，轮转痕不进时间序列）。
 HB_KIND_BEAT = "beat"
 HB_KIND_ROTATE = "rotate"
+#: D2：非 beat 业务档的台账行 kind——失败档**必须在台账可见**（不被
+#: `heartbeat_ledger_stats` 按 kind==HB_KIND_BEAT 的过滤吞掉）。
+#: #376（2026-10-14）已接线：beat 与 tick 两档的失败行（ok 为假）统一进
+#: `heartbeat_ledger_stats` 的 failed/failures 失败读数。
+HB_KIND_TICK = "tick"
+#: #376：失败明细保留条数（`failures` 只带**最近**这几条——读数有界）。
+FAILURES_KEEP = 5
 
 #: root → 已写次数（进程内；仅用于节流探测步长。跨进程各自计数，不影响正确性
 #: ——多写者共享同一活动文件时，任一方到点都会做一次 stat，只是探测得更密）。
@@ -292,12 +311,35 @@ def heartbeat_ledger_enabled(environ=None) -> bool:
     return str(env.get(HEARTBEAT_ENV, "1")) not in AUTO_OFF_VALUES
 
 
+#: D1 解耦开关：**缺省关**（"0"）——既有单线程基线（六档顺序）逐位不变。
+BEAT_THREAD_ENV = "MDCG_SUSTAIN_BEAT_THREAD"
+
+
+# 生效条件：environ 缺省取 os.environ，读 BEAT_THREAD_ENV 键，其 str() 值不在 AUTO_OFF_VALUES 中即返回 True（缺键回落 "0"＝关）；否则 False。
+def beat_thread_enabled(environ=None) -> bool:
+    """心跳独立线程开关（缺省**关**）：`MDCG_SUSTAIN_BEAT_THREAD` ∈ 关断字面量即关。
+
+    开启后 `start()` 额外起一条 daemon 线程专用 beat：业务档阻塞时心跳仍推进
+    （判活面与被判活对象不再共用执行体，D1）。缺省关 ⇒ 既有行为逐位不变。
+    """
+    env = os.environ if environ is None else environ
+    return str(env.get(BEAT_THREAD_ENV, "0")) not in AUTO_OFF_VALUES
+
+
 # 生效条件：给定库根 root，返回 root/HEARTBEAT_LOG 的拼接路径。
 def heartbeat_path(root: str) -> str:
     return os.path.join(root, HEARTBEAT_LOG)
 
 
 # 生效条件：给定库根 root，返回 root/HEARTBEAT_ARCHIVE 的拼接路径。
+# 生效条件：root 给定时返回 root/SUSTAIN_LOG 的绝对路径（与 heartbeat_path 同形）。
+# issue #547：落点路径的**单点 getter** —— 此前 sustain.py 内有两处直接拼
+# os.path.join(root, SUSTAIN_LOG)；与 heartbeat_path 对齐后产品代码只经 getter 取路径。
+def sustain_log_path(root: str) -> str:
+    """sustain 台账路径（单点）。"""
+    return os.path.join(root, SUSTAIN_LOG)
+
+
 def heartbeat_archive_dir(root: str) -> str:
     return os.path.join(root, HEARTBEAT_ARCHIVE)
 
@@ -406,7 +448,10 @@ def rotate_heartbeat(root: str, reason: str = "size"):
                "kind": HB_KIND_ROTATE, "ok": True, "shard": name,
                "bytes": size, "events": events, "pruned": pruned, "reason": reason}
         try:                               # 自述留痕：轮转本身可审计
-            append_jsonl(path, row)
+    # #326-④：append_jsonl 不再上抛、以 False 报写失败——本处**仍容忍**（best-effort
+    # 簿记），但失败不再静默：源头已记 fsutil.APPEND_FAILURES + 有界 stderr 告警
+    # （B 面单点）。显式消费返回值：不留裸调用（守卫 AST 钉子会抓）。
+            _ok = append_jsonl(path, row)
         except OSError:
             pass
         return {"shard": name, "bytes": size, "events": events, "pruned": pruned}
@@ -434,8 +479,33 @@ def _hb_prune_shards(root: str):
 
 
 # 生效条件：开关关（heartbeat_ledger_enabled() 为假）时返回 None 且不写盘；否则先经 _hb_rotate_if_needed(root) 有界闸门，再向 root/HEARTBEAT_LOG 追加一行 {"t","name","pid","kind":"beat","ok"(,"error")}，返回该行；任何写入异常被吞掉并返回 None（心跳不可因台账而中断）。
+
+
+# 生效条件：e 为 tick 内捕获的异常；返回「类名: 消息 @ 文件:行（末3帧摘要）」单行字符串（≤600 字）
+def _tick_error_summary(e: BaseException) -> str:
+    """tick 失败的**可定位**摘要（issue #804）。
+
+    早先只记 `类名: 消息` —— `RuntimeError: dictionary changed size during iteration`
+    这种没有栈的报错等于零定位信息（实测 5 次、5 个不同 pid 全无 traceback）。
+    现在追加末 3 帧 `文件:行 函数` 与最终错误行；仍压成**一行**，不破坏 `_heartbeat.jsonl` 的逐行 JSON 契约。
+    """
+    import traceback
+    head = "%s: %s" % (type(e).__name__, str(e)[:200])
+    try:
+        tb = traceback.extract_tb(e.__traceback__)
+    except Exception:                 # noqa: BLE001 —— 取栈失败也不影响主流程
+        return head
+    if not tb:
+        return head
+    frames = tb[-3:]
+    where = " <- ".join("%s:%d %s" % (os.path.basename(f.filename), f.lineno, f.name)
+                       for f in frames)
+    return ("%s @ %s" % (head, where))[:600]
+
+
 def record_heartbeat(root: str, name: str, *, ok: bool = True, error=None,
-                     t=None, pid=None, extra=None) -> dict:
+                     t=None, pid=None, extra=None,
+                     kind: str = HB_KIND_BEAT) -> dict:
     """追加一条**心跳周期**记录（append-only）——「连续 N 周期无断」的原始证据。
 
     字段（至少）：`t`（时间戳）+`name`（周期名）+`pid`+`ok`（该周期结果）；
@@ -446,7 +516,7 @@ def record_heartbeat(root: str, name: str, *, ok: bool = True, error=None,
         return None
     row = {"t": float(t) if t is not None else time.time(),
            "name": name, "pid": os.getpid() if pid is None else pid,
-           "kind": HB_KIND_BEAT, "ok": bool(ok)}
+           "kind": kind, "ok": bool(ok)}
     if error is not None:
         row["error"] = str(error)[:200]
     if extra:
@@ -469,29 +539,62 @@ def _hb_records(root: str):
         yield r
 
 
-# 生效条件：只读统计 root 下全部 kind="beat" 记录（name 非 None 时按周期名过滤）的 t 序列——以相邻 t 间隔 > threshold_s 为断点，返回 {n, threshold_s, shards, file, absent, span_s, span_iso, last_iso, last_age_s, segments, longest_s, longest_iso, count_in_longest, breaks, breaks_top}；无记录时 absent=True 且各读数 None。
+# 生效条件：只读统计 root 下 kind∈{beat,tick} 的记录（name 非 None 时按周期名过滤）——成功 beat 的 t 序列以相邻 t 间隔 > threshold_s 为断点；失败行（beat/tick 的 ok 为假）只进失败读数、不进时间序列；返回 {n, threshold_s, shards, file, failed, failures, absent, span_s, span_iso, last_iso, last_age_s, segments, longest_s, longest_iso, count_in_longest, breaks, breaks_top}；该过滤名下一条记录都没有时 absent=True 且各时序读数 None（只有失败行时 absent=False、n=0、failed=该档失败行数、failures=最近 FAILURES_KEEP 条明细）。
 def heartbeat_ledger_stats(root: str, *, name: str = None,
                            threshold_s: float = HEARTBEAT_GAP_THRESHOLD) -> dict:
-    """只读统计：**最长连续无断区间 / 断点数 / 最近一次周期时刻**。
+    """只读统计：**最长连续无断区间 / 断点数 / 最近一次周期时刻**（＋失败读数）。
 
     用途＝闭合答卷 §八 分诊第 4 项的「不可严格测得」——`_sustain.jsonl`（heal 动作
     台账）与心跳戳（覆盖式单点）都答不了，本台账答得了。**只读**：不写、不轮转。
     有界台账（分片 ≤ 保留片数 × 轮转阈值）使该读数代价有界。
+
+    #376（2026-10-14）：时间序列**只纳入成功的 beat**——原实现按 `kind=="beat"`
+    取数，把 `ok=False` 的心跳也折成时间戳计入，于是「连续 N 周期无断」被失败行
+    刷长、业务档失败行则被 kind 过滤**整个丢弃**（两类表现同一根因）。修后：失败
+    的 beat 与业务档 tick 进**独立失败读数** `failed`（失败行数）与 `failures`
+    （最近 `FAILURES_KEEP` 条明细，落账序）。**不改写入路径 / 调度 / 配置 / 告警**
+    （本函数只读）；**全成功台账的原有读数逐位不变**（n/threshold_s/shards/file/
+    absent/span_*/last_*/segments/longest_*/count_in_longest/breaks* 一律照旧，
+    两个失败字段是纯增量）。`absent` 口径随之钉为「该过滤名下**一条记录都没有**」：
+    只有失败行的档位是 absent=False + n=0 + failed=k（那正是必须可见的形态），
+    空台账仍 absent=True。
     """
-    ts = []
+    def _num(x):                     # t 可取数判据（bool 不算数，沿用原口径）
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    ts, failed, failures = [], 0, []
     for r in _hb_records(root):
-        if not isinstance(r, dict) or r.get("kind") != HB_KIND_BEAT:
+        if not isinstance(r, dict):
             continue
+        _kind = r.get("kind")
+        if _kind not in (HB_KIND_BEAT, HB_KIND_TICK):
+            continue                     # 轮转自述行等非周期行不进统计（原口径）
         if name is not None and r.get("name") != name:
             continue
+        if not r.get("ok", True):
+            # #376：失败行（beat 与 tick 同列）——契约见 HB_KIND_TICK 注释。
+            # **不进**时间序列：失败周期不是「无断」的证据。
+            failed += 1
+            _t = r.get("t")
+            failures.append({"t": float(_t) if _num(_t) else None,
+                             "iso": _iso(_t) if _num(_t) else None,
+                             "name": r.get("name"), "kind": _kind,
+                             "error": r.get("error")})
+            continue
+        if _kind != HB_KIND_BEAT:
+            continue                     # 成功业务档不进心跳时间序列（原口径）
         v = r.get("t")
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if _num(v):
             ts.append(float(v))
     ts.sort()
+    # 失败明细按**落账序**取最近 FAILURES_KEEP 条（_hb_records 恒为时间序流）。
     out = {"n": len(ts), "threshold_s": float(threshold_s),
-           "shards": len(_hb_shards(root)), "file": HEARTBEAT_LOG}
+           "shards": len(_hb_shards(root)), "file": HEARTBEAT_LOG,
+           "failed": failed, "failures": failures[-FAILURES_KEEP:]}
     if not ts:
-        out.update({"absent": True, "segments": 0, "longest_s": None,
+        # absent＝该过滤名下**一条记录都没有**（既无成功 beat 也无失败行）。
+        # 只有失败行时 absent=False：那种台账恰恰是必须看得见的一种形态。
+        out.update({"absent": failed == 0, "segments": 0, "longest_s": None,
                     "longest_iso": None, "count_in_longest": 0,
                     "breaks": 0, "breaks_top": [], "span_s": None,
                     "span_iso": None, "last_iso": None, "last_age_s": None})
@@ -576,7 +679,7 @@ def _last_mutual_restart(root: str, peer: str) -> float:
     """_sustain.jsonl 里该对端最近一次互维拉起时间（无 → 0.0，审计即状态）。"""
     last = 0.0
     try:
-        with open(os.path.join(root, SUSTAIN_LOG), encoding="utf-8") as f:
+        with open(sustain_log_path(root), encoding="utf-8") as f:
             for line in f:
                 try:
                     r = json.loads(line)
@@ -733,7 +836,7 @@ def _index_log_shards(root: str):
     return [f for f in os.listdir(d) if f.endswith(".log")]
 
 
-# 生效条件：cg 具备 crypto_status 且其返回 unlocked 为假时，返回 cg.index['nodes'] 中 sensitivity 属 crypto.ENCRYPTED_LEVELS 的条目数；属性缺失、调用异常或已解锁时返回 0。
+# 生效条件：cg 具备 crypto_status 且其返回 unlocked 为假时，返回 cg.index['nodes'] 中 sensitivity 经 crypto.is_encrypted_level 判为加密档的条目数；属性缺失、调用异常或已解锁时返回 0。
 def _locked_nodes(cg) -> int:
     """加密引擎在「未解锁」状态下被隔离的私有节点数（缺密钥 = 权限事实）。"""
     if not hasattr(cg, "crypto_status"):
@@ -750,7 +853,7 @@ def _locked_nodes(cg) -> int:
     # during iteration')（N138，FI-M04）。list() 拷贝在 C 层一次完成（迭代期间
     # 不释放 GIL），故快照自身原子；判据与结果逐位不变（只换取用方式）。
     return sum(1 for e in list(nodes.values())
-               if (e.get("sensitivity") or "") in crypto.ENCRYPTED_LEVELS)
+               if crypto.is_encrypted_level(e.get("sensitivity")))
 
 
 # --------------------------------------------------------------------------
@@ -989,7 +1092,7 @@ def _seal_half_line(path: str):
 
 # 生效条件：root/op/action 必填，向 root/SUSTAIN_LOG（模块常量）追加一行含 t/op/action/detail(截断 200)/pid 的 JSONL，无返回值。
 def _audit(root: str, op: str, action: str, detail: str = ""):
-    append_jsonl(os.path.join(root, SUSTAIN_LOG),
+    append_jsonl(sustain_log_path(root),
                  {"t": time.time(), "op": op, "action": action,
                   "detail": str(detail)[:200], "pid": os.getpid()})
 
@@ -1104,14 +1207,21 @@ def heal(cg, *, name: str = "md_cg", dry_run: bool = False,
         except Exception as e:                       # 自愈失败不能拖垮进程
             actions.append({"code": code, "detail": detail, "applied": True,
                             "ok": False, "error": f"{type(e).__name__}: {e}"})
+            # #404：台账是**外部可见读数**，必须与事实一致——失败时把「清理 N 个…」改写成
+            # 带结果的形态再落账，否则 `_audit` 会照写一行「已清理 N 个」的假账（issue 期望 #2）。
+            # 只改 detail（不动 applied/ok 语义）。
+            detail = "%s → 失败：%s: %s" % (detail, type(e).__name__, e)
         else:
             # `fn()` 跑完 ≠ 修好：返回 dict 且 ok is False（或 truncated）时
             # 如实记 ok=False——「重建失败」绝不能被记成 ok=True。
             bad = _bad_result(res)
             row = {"code": code, "detail": detail, "applied": True, "ok": not bad}
             if isinstance(res, dict):
+                # #404：白名单是**回执的判据面**——诚实计数（removed/planned）必须进得来，
+                # 否则「删了几个」到不了外部读数（本件首版就被自己的守卫抓到这一点）。
                 brief = {k: res[k] for k in ("ok", "indexed", "files", "truncated",
-                                             "roots_missing", "errors")
+                                             "roots_missing", "errors",
+                                             "removed", "planned")
                          if k in res}
                 if isinstance(brief.get("errors"), list):
                     brief["errors"] = brief["errors"][:1]
@@ -1152,13 +1262,27 @@ def heal(cg, *, name: str = "md_cg", dry_run: bool = False,
     if "stale_temps" in codes:
         paths = _list_stale_temps(root, stale_temp_age)
 
-# 生效条件：对闭包变量 paths 中每个路径尝试 os.remove(p)，单个路径的 OSError 被吞掉后继续处理后续路径；
+# 生效条件：对闭包变量 paths 逐个 os.remove 并按**实际结果**返回 {"ok","removed","planned","errors"}——单条失败记入 errors 后继续；paths 非空而**一个都没删掉**时抛 OSError（让 act 如实记 ok=False，不假装成功）；paths 为空时返回 ok=True/removed=0（无事可做不是失败）。
         def _sweep():
+            # #404（2026-10-16）根因：原实现 `except OSError: pass` 吞掉失败、且返回 None ⇒
+            # act 的 `_bad_result(None)` 为假 ⇒ 回执 `applied=True/ok=True`，`_audit` 同时照写
+            # 「清理 N 个陈旧临时文件」——**回执与台账都与事实相反**（同函数内 seal_half_lines
+            # 不吞异常，本处是唯一把失败吞成成功的动作，与「绝不假装成功」正面对撞）。
+            # 修法：按实际结果回报 + 全失败即抛（fail-loud）；**不改 act 的 applied 语义**——
+            # 沿用仓内既有口径（scrub.py 的 #411 修法：applied=动作跑过、ok=按事实判）。
+            done, failed = 0, []
             for p in paths:
                 try:
                     os.remove(p)
-                except OSError:
-                    pass
+                except OSError as e:
+                    failed.append("%s: %s" % (os.path.basename(p), e))
+                else:
+                    done += 1
+            if paths and done == 0:
+                raise OSError("陈旧临时件一个都没删掉（%d/%d）：%s"
+                              % (done, len(paths), "；".join(failed[:3])))
+            return {"ok": not failed, "removed": done, "planned": len(paths),
+                    "errors": failed[:3]}
         act("sweep_temps", f"清理 {len(paths)} 个陈旧临时文件", _sweep)
     if "half_line_logs" in codes:
         paths = _half_line_logs(root)
@@ -1229,6 +1353,57 @@ class SessionLedger:
             except (ValueError, OSError):
                 pass
         return {"schema": 1, "sessions": {}}
+
+# 生效条件：session 非空时返回该会话是否被标记为 private（缺省 False＝公开）
+    def is_private(self, session) -> bool:
+        """该会话是否「内容私有」（issue #694：默认公开，可逐会话自选私有）。
+
+        缺省 False：既有行为不变（DEFAULT_SENSITIVITY=internal，跨会话共享）。
+        """
+        if not session:
+            return False
+        rec = (self._load().get("sessions") or {}).get(str(session)) or {}
+        return bool(rec.get("private"))
+
+# 生效条件：session 非空时把该会话的 private 标志置为 private 并落盘，返回新状态 dict
+    # 生效条件：session 非空时返回该会话登记的「职能」（issue #929 分类真源；未登记返回空串）
+    def duty_of(self, session) -> str:
+        """该会话担任的职能（如 maintenance/audit/roleplay/daily；未登记返回空串）。
+
+        为什么要它：审核裁决记录、变更单、维护动作都是**工作留痕**，属「工作」；
+        而对话沉淀属「日常」。两者该分开取（工作记录进审核页，日常进最近记忆），
+        判据不是内容像不像，而是**这个会话担任什么职能**——同一份自我认知，不同会话不同职责。
+        """
+        if not session:
+            return ""
+        rec = (self._load().get("sessions") or {}).get(str(session)) or {}
+        return str(rec.get("duty") or "")
+
+    # 生效条件：session 非空时把该会话的职能登记为 duty（空串=撤销登记）并落盘，返回新状态
+    def set_duty(self, session, duty):
+        """登记/撤销会话职能（只影响**后续写入的打标**；已写节点不改写历史）。"""
+        if not session:
+            raise ValueError("须指定 session")
+        d = self._load()
+        sess = d.setdefault("sessions", {}).setdefault(str(session), {})
+        val = str(duty or "").strip().lower()
+        if val:
+            sess["duty"] = val
+        else:
+            sess.pop("duty", None)
+        self._save(d)
+        return {"session": str(session), "duty": val}
+
+    def set_private(self, session, private):
+        """切换会话的内容私有档（只影响**后续写入**；已写节点不改，避免静默改写历史）。"""
+        if not session:
+            raise ValueError("须指定 session")
+        d = self._load()
+        sess = d.setdefault("sessions", {}).setdefault(str(session), {})
+        sess["private"] = bool(private)
+        self._save(d)
+        return {"session": str(session), "private": bool(private),
+                "note": "仅影响后续写入；已写节点密级不变"}
 
 # 生效条件：传入 d 时执行 atomic_write(self.path, json.dumps(d, ensure_ascii=False, indent=1))，自身无返回值；
     def _save(self, d):
@@ -1355,6 +1530,11 @@ class SustainLoop:
                                       if sleep_scrub_apply is None
                                       else sleep_scrub_apply)
         self.last_sleep = None
+        # 第七档：主动队列（2026-11-18）。间隔/档位取自 intent_tick 的**单一真源**读取器，
+        # 本处不写第二份缺省字面量。
+        from . import intent_tick as _intent
+        self.intent_interval = float(_intent.interval())
+        self.last_intent = None
         self.sleeps = []
         self.sleep_round = 0
         self.task_running = False
@@ -1379,9 +1559,11 @@ class SustainLoop:
         self.current_tick = None
         self.last_tick_done = None
         self.last_tick_error = None
+        self.last_tick_hook_error = None
         self._ticks_wrapped = False          # 六档进度面包装的幂等标记
         self._started_at = None
         self._th = None
+        self._beat_th = None                 # D1：独立心跳线程（缺省关）
         self._stop = threading.Event()
         self._lock = threading.Lock()
 
@@ -1424,10 +1606,11 @@ class SustainLoop:
 
 # 生效条件：无入参；返回进度三字段 dict（current_tick / last_tick_done / last_tick_error；None 值由 write_stamp 丢弃）——写戳与 status 读取的唯一取值面。
     def _progress_fields(self) -> dict:
-        """进度三字段（写点与读取的**单一取值面**）。"""
+        """进度字段（写点与读取的**单一取值面**；None 值由 write_stamp 丢弃）。"""
         return {"current_tick": self.current_tick,
                 "last_tick_done": self.last_tick_done,
-                "last_tick_error": self.last_tick_error}
+                "last_tick_error": self.last_tick_error,
+                "last_tick_hook_error": self.last_tick_hook_error}
 
 # 生效条件：以 write_stamp(self.name, self.d, task_running=self.task_running, root=self.cg.root, uptime=... if self._started_at else 0.0, **进度三字段) 刷新既有心跳戳（原子替换）；写失败静默（与心跳同纪律）——进度面缺失是已知边界（写失败时 status 的当前档读数退化为 null）。
     def _flush_progress(self):
@@ -1466,6 +1649,256 @@ class SustainLoop:
         return self
 
 # 生效条件：name 为该档名、fn 为该档可调用；返回包装函数 wrapped——调用时先写 current_tick={name, started_at, pid} 并刷新戳，调 fn(*a, **kw)，异常记入 last_tick_error={name, error: 类名+摘要（截 200 字符）, t} 并**不重抛**（容忍≠静默；`_run` 的既有 except 保留为兜底），随后清 current_tick、记 last_tick_done={name, t, ok} 并再刷新戳。
+    _HOOK_STRIP_EXACT = frozenset({
+        "MDCG_MASTER_KEY", "MDCG_TOKEN", "MDCG_TOKEN_FILE", "MDCG_ADMIN_TOKEN",
+        "MDCG_LEGACY_ENV_ADMIN", "MDCG_LEGACY_ENV_AUTH",
+        "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+        "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    })
+    _HOOK_SECRET_PARTS = ("KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CRED", "ADMIN")
+
+    @staticmethod
+    def _validate_tick_hook_detail(raw_path: str, *, base_dirs=()):
+        """校验外钩路径（SEC-02）：拒绝标志注入(-c 等)、路径穿越、非正则 .py 文件。
+
+        返回 `(realpath, err_cls, reason)`；通过时 `err_cls == reason == ""`。
+        """
+        import stat as _stat
+        p = str(raw_path or "").strip()
+        if not p:
+            return "", "ValueError", "empty_path"
+        if "\x00" in p or "\n" in p or "\r" in p:
+            return "", "ValueError", "invalid_chars"
+        if p.startswith("-"):
+            return "", "ValueError", "flag_injection"
+        if ".." in p.replace("\\", "/").split("/"):
+            return "", "ValueError", "path_traversal"
+        try:
+            if not os.path.isabs(p) and base_dirs:
+                cand_p = None
+                for _bd in base_dirs:
+                    _try_p = os.path.join(_bd, p)
+                    if os.path.lexists(_try_p):
+                        cand_p = _try_p
+                        break
+                if cand_p is None:
+                    cand_p = os.path.abspath(p) if os.path.lexists(os.path.abspath(p)) else os.path.join(base_dirs[0], p)
+            else:
+                cand_p = os.path.abspath(p)
+            real = os.path.realpath(cand_p)
+            if real.startswith("-") or os.path.basename(real).startswith("-"):
+                return "", "ValueError", "flag_injection"
+            if os.path.splitext(real)[1].lower() != ".py":
+                return "", "ValueError", "not_py_file"
+            st = os.stat(real)
+            if not _stat.S_ISREG(st.st_mode):
+                return "", "ValueError", "not_regular_file"
+            return real, "", ""
+        except FileNotFoundError:
+            return "", "FileNotFoundError", "not_found"
+        except OSError as exc:
+            return "", type(exc).__name__, "stat_error"
+
+    @classmethod
+    def _validate_tick_hook(cls, raw_path: str) -> str:
+        """校验外钩路径（SEC-02）：拒绝标志注入(-c 等)、路径穿越、非正则 .py 文件；返回 realpath 或 ''。"""
+        real, _ecls, _ereas = cls._validate_tick_hook_detail(raw_path)
+        return real
+
+    @staticmethod
+    def _path_within_dir(cand: str, base_dir: str) -> bool:
+        """判定规范化后的文件路径 cand 是否严格落在目录 base_dir 内（防兄弟目录前缀碰撞）。"""
+        if not cand or not base_dir:
+            return False
+        try:
+            c = os.path.normcase(os.path.realpath(cand))
+            b = os.path.normcase(os.path.realpath(base_dir))
+            if not os.path.isdir(b):
+                return False
+            return os.path.commonpath([b, c]) == b and c != b
+        except (OSError, ValueError):
+            return False
+
+    def _record_tick_hook_error(self, err_cls: str, reason: str, path: str = "",
+                                *, tick: str = None, source: str = "hook",
+                                detail: str = "") -> None:
+        """记录外钩拒绝或执行失败原因到 `self.last_tick_hook_error`（容忍≠静默）。"""
+        p_show = str(path or "")[:300]
+        if detail:
+            msg = "%s(%s): %s — %s" % (err_cls, reason, p_show, str(detail)[:200])
+        else:
+            msg = "%s(rejected:%s): %s" % (err_cls, reason, p_show)
+        self.last_tick_hook_error = {
+            "t": time.time(),
+            "name": tick,
+            "source": source,
+            "reason": reason,
+            "path": p_show,
+            "error": msg[:400],
+        }
+
+    @classmethod
+    def _tick_hook_env(cls) -> dict:
+        """外钩子进程 env（SEC-02）：剥离所有密钥/令牌/凭证环境变量，防止外钩读取主密钥与令牌。"""
+        out = {}
+        for k, v in os.environ.items():
+            ku = str(k).upper()
+            if ku in cls._HOOK_STRIP_EXACT:
+                continue
+            if ku.startswith("MDCG_") and any(tok in ku for tok in cls._HOOK_SECRET_PARTS):
+                continue
+            out[k] = v
+        out["PYTHONUTF8"] = "1"
+        return out
+
+    def _tick_hook_path(self, *, _tick: str = None):
+        """外钩路径的取值面（单点 · SEC-02 加固）：**配置文件优先，env 兜底**。
+
+        `<root>/_tick_hook.json` ＝ {"path": "...", "enabled": true}
+        为什么配置文件优先：env 改一次要重启一次进程，配置文件每次 tick 现读（stat 缓存），
+        改完下一分钟即生效。
+        安全约束（保住全部加固项且绝不静默）：
+          · 配置文件中的 `path` 须为常规 `.py` 文件，拒绝 `-` 开头、`..`、控制字符、
+            非常规文件、非 `.py` 后缀；
+          · 且其 `realpath` 须落在 `<cg.root>` 内，或落在 `MDCG_TICK_HOOK` 指定的目录内
+            （或与 `MDCG_TICK_HOOK` 指定的单个 `.py` 文件一致）；
+          · `_tick_hook.json` 的 `enabled=false` 可动态暂停（免重启，不算错误）；
+          · 任何一次拒绝都会写入 `self.last_tick_hook_error`（类名 + 原因 + 路径），
+            绝不静默丢弃。
+        """
+        root = getattr(getattr(self, "cg", None), "root", None)
+        root_real = ""
+        if root:
+            try:
+                _rr = os.path.realpath(os.path.abspath(str(root)))
+                if os.path.isdir(_rr):
+                    root_real = _rr
+            except OSError:
+                root_real = ""
+
+        env_raw = str(os.environ.get("MDCG_TICK_HOOK") or "").strip()
+        env_file = ""
+        env_dir = ""
+        env_err = None
+        if env_raw:
+            if "\x00" in env_raw or "\n" in env_raw or "\r" in env_raw:
+                env_err = ("ValueError", "invalid_chars")
+            elif env_raw.startswith("-"):
+                env_err = ("ValueError", "flag_injection")
+            elif ".." in env_raw.replace("\\", "/").split("/"):
+                env_err = ("ValueError", "path_traversal")
+            else:
+                try:
+                    _ed = os.path.realpath(os.path.abspath(env_raw))
+                    if os.path.isdir(_ed):
+                        env_dir = _ed
+                except OSError:
+                    env_dir = ""
+                if not env_dir:
+                    _ef, _ecls, _ereas = self._validate_tick_hook_detail(env_raw)
+                    if _ef:
+                        env_file = _ef
+                    else:
+                        env_err = (_ecls, _ereas)
+
+        cfg = os.path.join(str(root), "_tick_hook.json") if root else None
+        if cfg:
+            cfg_exists = False
+            data = None
+            try:
+                st = os.stat(cfg)
+                cfg_exists = True
+                key = (cfg, st.st_mtime_ns, st.st_size)
+                cached = getattr(self, "_hook_cfg_cache", None)
+                if cached and cached[0] == key:
+                    data = cached[1]
+                else:
+                    with open(cfg, encoding="utf-8") as f:
+                        data = json.load(f)
+                    self._hook_cfg_cache = (key, data)
+            except FileNotFoundError:
+                cfg_exists = False
+            except (OSError, ValueError, TypeError) as exc:
+                self._record_tick_hook_error(
+                    type(exc).__name__, "config_error", cfg,
+                    tick=_tick, source="config", detail=str(exc))
+                return ""
+            if cfg_exists:
+                if not isinstance(data, dict):
+                    self._record_tick_hook_error(
+                        "TypeError", "config_not_object", cfg,
+                        tick=_tick, source="config")
+                    return ""
+                if data.get("enabled") is False:
+                    return ""
+                p = str(data.get("path") or "").strip()
+                if p:
+                    base_dirs = tuple(d for d in (root_real, env_dir) if d)
+                    cand, ecls, ereas = self._validate_tick_hook_detail(
+                        p, base_dirs=base_dirs)
+                    if not cand:
+                        self._record_tick_hook_error(
+                            ecls, ereas, p, tick=_tick, source="config")
+                        return ""
+                    allowed = False
+                    if root_real and self._path_within_dir(cand, root_real):
+                        allowed = True
+                    elif env_file and os.path.normcase(cand) == os.path.normcase(env_file):
+                        allowed = True
+                    elif env_dir and self._path_within_dir(cand, env_dir):
+                        allowed = True
+                    if allowed:
+                        return cand
+                    self._record_tick_hook_error(
+                        "PermissionError", "outside_allowed_roots", p,
+                        tick=_tick, source="config")
+                    return ""
+
+        if env_file:
+            return env_file
+        if env_err is not None:
+            self._record_tick_hook_error(
+                env_err[0], env_err[1], env_raw, tick=_tick, source="env")
+        return ""
+
+    # 生效条件：每档 tick 跑完后调用；返回 None。外钩路径由 _tick_hook_path 单点决定。
+    def _run_tick_hook(self, name):
+        """每档 tick 跑完后的**通用外钩**（无业务语义）：指向一个经校验的 .py 时以子进程执行
+        `python -X utf8 -- <hook> --tick <name>`，剥离密钥 env，超时 60s，失败**绝不抛**；
+        任何拒绝或执行失败均写入 `self.last_tick_hook_error`（容忍≠静默）。
+
+        为什么放在内核外：与记忆内核无关的本地记录（个人状态、外部台账、第三方告警）
+        不该长进内核语义里；内核只提供一个「已经跑完一轮心跳」的时刻。
+        """
+        import re as _re
+        tick_name = str(name or "").strip()
+        hook = self._tick_hook_path(_tick=tick_name or None)
+        if not hook:
+            return
+        if not _re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", tick_name):
+            self._record_tick_hook_error(
+                "ValueError", "invalid_tick_name", hook,
+                tick=tick_name or None, source="hook",
+                detail="tick=%r" % (name,))
+            return
+        try:
+            cp = subprocess.run(
+                [sys.executable, "-X", "utf8", "--", hook, "--tick", tick_name],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.DEVNULL, timeout=60,
+                env=self._tick_hook_env())
+            if cp.returncode != 0:
+                err_tail = ((cp.stderr or cp.stdout or "").strip().splitlines() or [""])[-1][:180]
+                self._record_tick_hook_error(
+                    "RuntimeError", "nonzero_exit", hook,
+                    tick=tick_name, source="hook",
+                    detail="rc=%d%s" % (cp.returncode, (": " + err_tail) if err_tail else ""))
+        except Exception as exc:                 # noqa: BLE001
+            self._record_tick_hook_error(
+                type(exc).__name__, "exec_error", hook,
+                tick=tick_name, source="hook", detail=str(exc))
+            # 外钩失败不得影响心跳本身
+
     def _wrap_tick(self, name: str, fn):
         """单档 tick 的**进度面包裹**（issue #63）：进/出各留读数，异常不静默。
 
@@ -1482,9 +1915,19 @@ class SustainLoop:
                 fn(*a, **kw)
             except Exception as e:                   # noqa: BLE001
                 ok_ = False
+                if name != "beat":
+                    # D2：失败档**必须在台账可见**——非 beat 业务档每轮失败追加
+                    # 一条 kind="tick" 行（beat 自身失败已由 beat() 记 ok=False）。
+                    # 【issue #804】早先只记「类名: 消息」⇒ 5 次 RuntimeError 全无定位信息
+                    # （连抛在哪一行都不知道）。现追加 traceback 尾部（最后 3 帧 + 错误行），
+                    # 台账仍是一条 JSON 行（不破坏既有解析）。
+                    record_heartbeat(self.cg.root, name, ok=False,
+                                     error=_tick_error_summary(e),
+                                     kind=HB_KIND_TICK)
                 self.last_tick_error = {"name": name, "t": time.time(),
                                         "error": "%s: %s" % (type(e).__name__,
                                                              str(e)[:200])}
+            self._run_tick_hook(name)
             self.current_tick = None
             self.last_tick_done = {"name": name, "t": time.time(), "ok": ok_}
             self._flush_progress()
@@ -1529,6 +1972,12 @@ class SustainLoop:
         self._th = threading.Thread(target=self._run, name="mdcg-sustain",
                                     daemon=True)
         self._th.start()
+        if beat_thread_enabled():
+            # D1：心跳独立线程（缺省关）——业务档阻塞时心跳仍推进。
+            self._beat_th = threading.Thread(target=self._beat_loop,
+                                             name="mdcg-sustain-beat",
+                                             daemon=True)
+            self._beat_th.start()
         return self
 
 # 生效条件：调用时置 _stop 事件，self._th 非 None 时 join(timeout)（默认 3.0）后置为 None，随后 clear_stamp(self.name, self.d)，返回 self；
@@ -1537,21 +1986,34 @@ class SustainLoop:
         if self._th is not None:
             self._th.join(timeout)
             self._th = None
+        bt = getattr(self, "_beat_th", None)
+        if bt is not None:
+            bt.join(timeout)                 # _stop 已置位 ⇒ 心跳线程即刻退出
+            self._beat_th = None
         clear_stamp(self.name, self.d)
         return self
 
 # 生效条件：self._stop 未置位期间轮询（**先调 _wrap_ticks 给六档包上进度面，幂等**），按 beat_interval/heal_interval/scrub_interval/evolve_interval/tidy_interval/**sleep_interval（第六档）** 到期分别执行 beat 与 _tick_heal/_tick_scrub/_tick_evolve/_tick_tidy/_tick_sleep（六档调用形态与既有五档逐字同构：try/except 吞异常 + `_stop.wait(_POLL)` 收尾；进/出读数与异常记录由包装单点提供——issue #63）；
     def _run(self):
         self._wrap_ticks()               # issue #63：六档包上进度面（幂等，形态不变）
+        # issue #207 T1（2026-10-13 DSH 端）：beat 的**调度源**在开启独立心跳线程后
+        # 应当**转移**而不是**叠加**。原实现下 start() 起了 _beat_loop 线程，
+        # 而本循环仍在按 beat_interval 调 beat() —— 两路叠加，心跳与台账行数按
+        # 倍率翻倍（实测 OFF=30 / ON=59 @0.2s），且 status()["beats"] 这一对外
+        # 读数随之失真（uptime/beats 被外部用来推「转过多少轮」）。
+        # 本函数自己的 docstring 写的就是「唯一改动的是 beat 的**调度源**」——
+        # 是转移语义。缺省关时本标志恒为 True，既有单线程基线逐位不变。
+        own_beat = not beat_thread_enabled()
         next_beat = time.time() + self.beat_interval
         next_heal = time.time() + self.heal_interval
         next_scrub = time.time() + self.scrub_interval
         next_evolve = time.time() + self.evolve_interval
         next_tidy = time.time() + self.tidy_interval
         next_sleep = time.time() + self.sleep_interval
+        next_intent = time.time() + self.intent_interval
         while not self._stop.is_set():
             now = time.time()
-            if now >= next_beat:
+            if own_beat and now >= next_beat:
                 try:
                     self.beat()
                 except Exception:
@@ -1587,9 +2049,43 @@ class SustainLoop:
                 except Exception:
                     pass                       # 睡眠周期失败不中断常驻
                 next_sleep = now + self.sleep_interval
+            # 第七档：主动队列（2026-11-18）——没人提问时也要起身。
+            if now >= next_intent:
+                try:
+                    self._tick_intent()
+                except Exception:
+                    pass                   # 主动队列失败不中断常驻
+                next_intent = now + self.intent_interval
             self._stop.wait(_POLL)
 
+    # ---- D1：心跳独立线程（缺省关）----
+
+# 生效条件：由 start() 在 beat_thread_enabled() 为真时起一条 daemon 线程执行；循环里每 beat_interval 调一次 self.beat()，异常吞掉（心跳失败不拖垮常驻），_stop 置位即退出。
+    def _beat_loop(self):
+        """独立心跳线程体（D1）：与业务档**不共用执行体**——业务档阻塞时心跳仍推进。
+
+        唯一改动的是 beat 的**调度源**（多一条线程），复用既有 `beat()`（写戳 +
+        台账，纯追加、无共享可变状态）；缺省关时本线程不启动，既有单线程基线
+        逐位不变。线程退出由 `_stop` 事件驱动（`stop()` 置位后 wait 立即返回）。
+        """
+        while not self._stop.wait(self.beat_interval):
+            try:
+                self.beat()
+            except Exception:                    # noqa: BLE001
+                pass                             # 心跳失败不中断常驻
+
 # 生效条件：以 apply=self.auto_tidy 调 writelimit.tidy_contextual(self.cg, actor="sustain_tidy")，把 t/scanned/groups/members/applied_count/auto_tidy 记入 self.last_tidy 与 tidys（仅保留最近 20 条），随后调 _tick_conformance()；auto_tidy 为假时只盘点不落盘；
+    def _tick_intent(self):
+        """主动队列（2026-11-18）：无人提问时取一条**自己留下的**待办，留一行台账。
+
+        只读库 + 追加 `_intent.jsonl`；**不写记忆**——无人值守时对库做写操作风险不对等，
+        边界写在 `md_cg/intent_tick.py` 的模块 docstring 里。
+        """
+        from . import intent_tick
+        rec = intent_tick.step(self.cg, actor="sustain_intent")
+        self.last_intent = rec
+        return rec
+
     def _tick_tidy(self):
         """整理巡检（contextual 流水治理·读侧）：同构组聚合 + 成员降权。
 
@@ -1692,7 +2188,7 @@ class SustainLoop:
     def _tick_scrub(self):
         """记忆自净：抽查 → 联想 → 去污染 → 校准偏差。
 
-        `auto_scrub=False`（默认）时只做只读巡检并记账，不动任何节点；
+        `auto_scrub=False` 时只做只读巡检并记账，不动任何节点；
         开启后才执行去污染（仍只做可逆动作、永不删节点）。
 
         抽样轮转（issue #66）：seed 按**轮次**派生（`scrub_round` 每 tick
@@ -1703,9 +2199,29 @@ class SustainLoop:
         from . import scrub
         self.scrub_round += 1
         seed = f"sustain:{self.scrub_round}"
-        rep = scrub.sweep(self.cg, dry_run=not self.auto_scrub, seed=seed)
+        # issue #804：崩溃轮也要在治理台账留痕。
+        # 病灶：sweep 是同步调用，异常直接穿出 ⇒ 既没有 rec、也没有 _scrub.jsonl 行，
+        # 台账 32 条全是 ok:true，无法看出「这一轮自净发生过但没完成」。
+        # 取向：补一行 op="sweep" ok=False（与成功轮同 op，用 ok 区分——下游按 op 统计不用改），
+        # 然后**照旧向上抛**：台账补账不等于掩盖失败，心跳面仍记 tick 失败。
+        # 幂等账不受影响：_handled 只认 op=="decontaminate" and ok。
+        try:
+            rep = scrub.sweep(self.cg, dry_run=not self.auto_scrub, seed=seed,
+                              max_seconds=scrub.DEFAULT_SWEEP_BUDGET_S)
+        except Exception as _e:
+            try:
+                scrub.record_event(self.cg, "sweep", ok=False,
+                             error=_tick_error_summary(_e),
+                             phase="sweep", round=self.scrub_round,
+                             seed=seed, dry_run=not self.auto_scrub)
+            except Exception:     # noqa: BLE001 —— 补账失败不得盖掉原始异常
+                pass
+            raise
         dec = rep["decontaminate"]
         rec = {"t": rep["t"], "ok": rep["ok"],
+               "partial": bool(rep.get("partial")),
+               "n_checked": rep["audit"].get("n_checked"),
+               "elapsed_s": rep.get("elapsed_s"),
                "n_issues": rep["audit"]["n_issues"],
                "n_high_medium": rep["n_high_medium"],
                "applied": dec["applied"],
@@ -1764,6 +2280,7 @@ class SustainLoop:
                 cur["running_s"] = None
         last_done = self.last_tick_done or (st or {}).get("last_tick_done")
         last_err = self.last_tick_error or (st or {}).get("last_tick_error")
+        last_hook_err = self.last_tick_hook_error or (st or {}).get("last_tick_hook_error")
         return {"name": self.name, "running": bool(self._th
                                                    and self._th.is_alive()),
                 "pid": os.getpid(),
@@ -1794,10 +2311,11 @@ class SustainLoop:
                 "sleeps": self.sleeps[-5:],
                 "last_conformance": self.last_conformance,
                 # 活体进度面（issue #63）：此刻在哪档 / 上一档完成 / 上一档错误
-                # / 超限告警（只上报，不杀线程）。
+                # / 外钩拒绝与执行错误 / 超限告警（只上报，不杀线程）。
                 "current_tick": cur,
                 "last_tick_done": last_done,
                 "last_tick_error": last_err,
+                "last_tick_hook_error": last_hook_err,
                 "stale_tick": self._stale_tick(cur),
                 "peers": peers(self.d),
                 "sessions": self.ledger.summary()}

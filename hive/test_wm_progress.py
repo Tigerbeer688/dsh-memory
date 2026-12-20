@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -68,7 +69,7 @@ def _job(tmp, name, with_progress=True, ok=True, entries=3, bad_line=False):
     if with_progress:
         ex.progress(d, kind="start", task="靶任务")
         for i in range(entries):
-            ex.progress(d, kind="tool", round=i + 1, tool="lingshu_cg",
+            ex.progress(d, kind="tool", round=i + 1, tool="cg",
                         brief=f"第 {i + 1} 轮")
         if bad_line:
             with open(os.path.join(d, ex.PROGRESS_FILE), "a",
@@ -140,7 +141,7 @@ check("C4 无 handoff 条目时 handoff=None", r1.get("handoff") is None)
 j4 = _job(tmp, "job_d", entries=2)
 # 用 exec 真实交回路径产出 handoff（不是手工造条目）——守卫「执行器产物 ↔ wm 读取面」互认
 _hd = ex._handoff({"model": "m"}, j4,
-                  [{"round": 1, "tool": "lingshu_cg", "ok": True, "brief": "第 1 轮"}],
+                  [{"round": 1, "tool": "cg", "ok": True, "brief": "第 1 轮"}],
                   {"total_tokens": 123}, 3, 210000, 200000)
 check("C5a _handoff 产物带 need_continue/completed（交接信号）",
       _hd.get("need_continue") is True and _hd.get("completed") is False)
@@ -268,6 +269,39 @@ _anc = wm._git(wm_repo, "merge-base", "--is-ancestor",
                str(mg.get("commit")), "task/job_g")
 check("G5 新任务分支从 main 主线创建（含已合并提交）",
       _anc.returncode == 0, (_anc.stderr or "")[:120])
+
+print("[H] 自定义快照分支复用与失败重试")
+branch = "task/shared-name"
+first = wm.cmd_snapshot(_job(tmp, "job_h1"), wm_repo, branch=branch)
+job_h2 = _job(tmp, "job_h2")
+try:
+    wm.cmd_snapshot(job_h2, wm_repo, branch=branch)
+    refused = False
+except wm.WmError:
+    refused = True
+check("H1 已有快照分支拒绝复用", first.get("ok") is True and refused)
+check("H2 既有快照的提交保持完整",
+      wm._git_ok(wm_repo, "rev-parse", "--short", branch).strip() == first.get("commit"))
+check("H3 被拒任务可用另一分支重试", wm.cmd_snapshot(job_h2, wm_repo).get("ok") is True)
+
+job_h3 = _job(tmp, "job_h3")
+real_git_ok = wm._git_ok
+
+
+def fail_commit(repo, *args):
+    if args[0] == "commit":
+        raise wm.WmError("test commit failure")
+    return real_git_ok(repo, *args)
+
+
+with patch.object(wm, "_git_ok", side_effect=fail_commit):
+    try:
+        wm.cmd_snapshot(job_h3, wm_repo)
+        failed = False
+    except wm.WmError as error:
+        failed = str(error) == "test commit failure"
+check("H4 提交失败如实返回", failed)
+check("H5 提交失败后可在原分支名重试", wm.cmd_snapshot(job_h3, wm_repo).get("ok") is True)
 
 print(f"\n结果：PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)

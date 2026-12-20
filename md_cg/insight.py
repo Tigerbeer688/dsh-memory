@@ -30,6 +30,7 @@ import os
 import time
 
 from . import protect
+from . import fsutil
 from .fsutil import append_jsonl
 
 INSIGHT_LOG = "_insight.jsonl"
@@ -44,7 +45,10 @@ STATE_FALSIFIED = "falsified"
 
 C1_WINDOW_MIN = 0.6                # C1 可检索度开窗门槛
 V1_MIN_EVIDENCE = 3                # V1（可检索/被引用）需 ≥3 条才成立
-IMPORTANCE_FLOOR = 0.9             # verified 后的重要度保底（对齐工具表）
+#: verified 后的重要度**保底**（对齐工具表）。
+#: ★ 与「高重要度」保护门槛是**两个语义**：后者是全仓单点 `protect.AUTO_PROTECT_IMPORTANCE`=0.70。
+#: 共用过一个常量名 `IMPORTANCE_FLOOR`（#433：改一个会改两个）⇒ 本批拆名归位。
+VERIFY_IMPORTANCE_FLOOR = 0.9
 CER_MIN_SAMPLES = 20               # 样本 < 20 不判定层状态
 
 PRESSURES = ("low", "medium", "high")
@@ -68,8 +72,13 @@ def log_path(cg):
 # 生效条件：向 log_path(cg) 追加 JSONL 的调用若抛任何异常都会被 except Exception 吞掉，无论成败最终都返回 rec。
 def _append(cg, rec):
     """留痕（best-effort）：审计不该反过来打断主流程。"""
+    # issue #443：调用方可控字段可无限长 ⇒ 单条记录先过总字节闸；超限跳过写入
+    # 并记失败（不抛——本函数是 best-effort 审计路径，抛错会被下面 except 吞掉）。
+    if not fsutil.bounded_record(rec):
+        fsutil._note_append_failure(log_path(cg), ValueError("record_too_large: issue #443"))
+        return rec
     try:
-        append_jsonl(log_path(cg), rec)
+        fsutil.append_jsonl_ledger(log_path(cg), rec)
     except Exception:                              # noqa: BLE001
         pass
     return rec
@@ -77,17 +86,20 @@ def _append(cg, rec):
 
 # 生效条件：getattr(cg,"index",None) 或其 "nodes" 为 None/假值时返回空列表，否则返回 nodes 中 (e or {}).get("tags") or [] 含 TAG_EVENT 的节点 id 列表。
 def _events(cg):
-    """全部洞见事件节点 id（按 index 层标签粗筛，避免全量读盘）。"""
+    """全部洞见事件节点 id（按 index 层标签粗筛，避免全量读盘；尊重可见性）。"""
+    from . import security as _sec
     nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}
     return [nid for nid, e in list(nodes.items())
-            if TAG_EVENT in ((e or {}).get("tags") or [])]
+            if TAG_EVENT in ((e or {}).get("tags") or [])
+            and _sec.current_node_visible(cg, nid, nodes)]
 
 
 # 生效条件：cg 具备 get，node_id 经 str(node_id or "").strip() 后非空（0/空串等假值回落空串即返回 None）、cg.get(nid) 返回真值节点、且该节点 frontmatter 的 tags（缺键或假值时按 [] 计）包含 TAG_EVENT 时返回该节点，否则返回 None。
 def _read_event(cg, node_id):
     """读洞见事件节点；非事件节点（标签不符）返回 None。"""
+    from . import security as _sec
     nid = str(node_id or "").strip()
-    if not nid:
+    if not nid or not _sec.current_node_visible(cg, nid):
         return None
     try:
         node = cg.get(nid)
@@ -109,10 +121,16 @@ def normalize(conditions=None):
     raw = dict(conditions or {})
     missing = [k for k in CONDITION_KEYS if k not in raw]
     out = {}
-    try:
-        c1 = float(raw.get("retrievability", 0.0) or 0.0)
-    except (TypeError, ValueError):
+    raw_c1 = raw.get("retrievability", 0.0)
+    if isinstance(raw_c1, bool) or raw_c1 is None:
         c1 = 0.0
+    else:
+        try:
+            c1 = float(raw_c1)
+        except (TypeError, ValueError, OverflowError):
+            c1 = 0.0
+        if not math.isfinite(c1):
+            c1 = 0.0
     out["retrievability"] = min(1.0, max(0.0, c1))
     out["outside_observer"] = bool(raw.get("outside_observer", False))
     cd = raw.get("cross_domain") or []
@@ -122,10 +140,17 @@ def normalize(conditions=None):
     out["premise_questioned"] = bool(raw.get("premise_questioned", False))
     pr = str(raw.get("pressure") or "medium").strip().lower()
     out["pressure"] = pr if pr in PRESSURES else "medium"
-    try:
-        out["continuity_turns"] = max(0, int(raw.get("continuity_turns") or 0))
-    except (TypeError, ValueError):
+    raw_ct = raw.get("continuity_turns")
+    if isinstance(raw_ct, bool) or raw_ct is None:
         out["continuity_turns"] = 0
+    else:
+        try:
+            if isinstance(raw_ct, float) and not math.isfinite(raw_ct):
+                out["continuity_turns"] = 0
+            else:
+                out["continuity_turns"] = max(0, int(raw_ct))
+        except (TypeError, ValueError, OverflowError):
+            out["continuity_turns"] = 0
     out["externalized"] = bool(raw.get("externalized", False))
     tn = str(raw.get("tone") or "neutral").strip().lower()
     out["tone"] = tn if tn in TONES else "neutral"
@@ -182,10 +207,21 @@ def record(cg, statement=None, conditions=None, category="", source="",
                 "state": fm.get("insight_state"), "window": w,
                 "existed_before": True, "duplicate": True,
                 "note": "同正文事件已存在，未重复写入（幂等）"}
-    tg = [TAG_EVENT] + [str(t) for t in (tags or [])]
+    tg = [TAG_EVENT] + [
+        str(t) for t in (tags or [])
+        if str(t) not in (TAG_VERIFIED, TAG_FALSIFIED)
+    ]
     if category:
         tg.append("insight_cat:%s" % category)
     body = statement if statement.endswith("\n") else statement + "\n"
+    if isinstance(importance, bool):
+        raise ValueError(f"importance 必须是有限数值（非 bool）：{importance!r}")
+    try:
+        imp_val = float(importance)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"importance 必须是有限数值：{importance!r}") from exc
+    if not math.isfinite(imp_val):
+        raise ValueError(f"importance 必须是有限数值（非 inf/nan）：{importance!r}")
     fm_extra = {
         "insight_state": STATE_PENDING,
         "insight_category": category,
@@ -197,9 +233,14 @@ def record(cg, statement=None, conditions=None, category="", source="",
         "insight_evidence": [],
         "insight_history": [],
     }
-    fm_extra.update(extra)
+    _reserved = frozenset(fm_extra.keys()) | {
+        "protected", "protection_reason", "verification_basis",
+        "insight_reason", "tags", "layer", "importance", "actor",
+    }
+    merged_extra = {k: v for k, v in extra.items() if k not in _reserved}
+    merged_extra.update(fm_extra)
     cg.add(nid, body, layer=INSIGHT_LAYER, tags=tg,
-           importance=float(importance), actor=actor, **fm_extra)
+           importance=imp_val, actor=actor, **merged_extra)
     _append(cg, {"action": "record", "node_id": nid, "category": category,
                  "source": source, "window_open": w["open"],
                  "blocked_by": w["blocked_by"], "missing": w["missing"],
@@ -233,7 +274,7 @@ def _normalize_evidence(evidence=None, v_types=None):
     return out
 
 
-# 生效条件：_read_event(cg,node_id) 取不到事件节点、或 verdict 经 str(verdict or "").strip().lower() 后非空且不是 verified/falsified 时抛 ValueError；verdict 为 None 或空白时按 v3 → v2 → v1 条数 ≥ V1_MIN_EVIDENCE 的顺序定 verified，有证据但不达门槛或无证据则保持 STATE_PENDING 并附 reason；显式 verdict 直接采信，verified 分支重要度保底 IMPORTANCE_FLOOR 并置保护位，falsified 分支打 TAG_FALSIFIED；裁决分支落盘前经 protect.guard_overwrite（层闸 + 保护闸），写盘后同步内存索引条目并**标脏**（cg._dirty[node_id]=ent，推进读缓存代际与索引增量日志）。
+# 生效条件：_read_event(cg,node_id) 取不到事件节点、或 verdict 经 str(verdict or "").strip().lower() 后非空且不是 verified/falsified 时抛 ValueError；verdict 为 None 或空白时按 v3 → v2 → v1 条数 ≥ V1_MIN_EVIDENCE 的顺序定 verified，有证据但不达门槛或无证据则保持 STATE_PENDING 并附 reason；显式 verdict 直接采信，verified 分支重要度保底 VERIFY_IMPORTANCE_FLOOR 并置保护位，falsified 分支打 TAG_FALSIFIED；裁决分支落盘前经 protect.guard_overwrite（层闸 + 保护闸），写盘后同步内存索引条目并**标脏**（cg._dirty[node_id]=ent，推进读缓存代际与索引增量日志）。
 def verify(cg, node_id=None, evidence=None, v_types=None, verdict=None,
            actor=None, note=""):
     """用 V1/V2/V3 外部证据裁决洞见事件。
@@ -243,7 +284,7 @@ def verify(cg, node_id=None, evidence=None, v_types=None, verdict=None,
       · V3 外部确证 或 V2 实践重复 → verified；
       · V1 可检索/被引用 需 **≥ V1_MIN_EVIDENCE 条** 才成立；
       · 其余（无证据 / V1 不足）→ **保持 pending 并给出原因**，不判定。
-    verified 后：重要度保底 0.9（``IMPORTANCE_FLOOR``）并置保护位。
+    verified 后：重要度保底 0.9（``VERIFY_IMPORTANCE_FLOOR``）并置保护位。
     裁决分支落盘前过 ``protect.guard_overwrite``（层闸 + 保护闸），写盘后同步
     内存索引条目并**标脏**（``cg._dirty[node_id]``，C-1）——否则读缓存默认开时
     同进程「verify 后读」拿旧 insight_state/tags/importance。
@@ -291,7 +332,14 @@ def verify(cg, node_id=None, evidence=None, v_types=None, verdict=None,
     tg = [t for t in (fm.get("tags") or []) if t not in (TAG_VERIFIED, TAG_FALSIFIED)]
     if final == STATE_VERIFIED:
         tg.append(TAG_VERIFIED)
-        fm["importance"] = max(float(fm.get("importance") or 0.0), IMPORTANCE_FLOOR)
+        raw_imp = fm.get("importance")
+        try:
+            cur_imp = 0.0 if (isinstance(raw_imp, bool) or raw_imp is None) else float(raw_imp)
+        except (TypeError, ValueError, OverflowError):
+            cur_imp = 0.0
+        if not math.isfinite(cur_imp):
+            cur_imp = 0.0
+        fm["importance"] = max(cur_imp, VERIFY_IMPORTANCE_FLOOR)
         fm["protected"] = True
         fm["protection_reason"] = "insight_verified"
         fm["verification_basis"] = "data"
@@ -304,24 +352,31 @@ def verify(cg, node_id=None, evidence=None, v_types=None, verdict=None,
     # （sustain layers=('self',) verify 他人的 contextual 事件）+ 保护腿
     # （self/anchor/immutable 节点被无痕覆写、无快照无审计）都由这一处补闸收口。
     # 层与敏感度取**本节点已读到的 frontmatter 真值**（不靠索引缺字段时的回落）。
+    _disk = os.path.join(cg.root, node["path"])
+    _content = node.get("content") or ""
     protect.guard_overwrite(cg, node_id, layer=fm.get("layer"),
                             sensitivity=fm.get("sensitivity"), actor=actor)
-    cg._write_node(node_id, os.path.join(cg.root, node["path"]), fm,
-                   node.get("content") or "")
-    ent = ((getattr(cg, "index", None) or {}).get("nodes") or {}).get(node_id)
-    if isinstance(ent, dict):
-        ent["importance"] = fm.get("importance")
-        ent["tags"] = list(tg)
-        ent["insight_state"] = final
-        # 标脏（N133 修复，对照先例 md_cg/mdcg.py 的 update_tags / verify 直写
-        # 分支 `self._dirty[node_id] = e`）：只改内存 entry 时读缓存（默认开）
-        # 的 path_gen 不推进 ⇒ `_fresh` 继续判旧 fm 新鲜，同进程「verify 后读」
-        # 拿到旧 insight_state/tags/importance；标脏同时让本写进
-        # `_dirty → flush → _index_log` 重放。**不下沉进 `_write_node`**（该口
-        # 另有「只对账索引不落盘」的调用方，下沉会凭空产生写入代际与自重载）。
-        _dirty = getattr(cg, "_dirty", None)
-        if isinstance(_dirty, dict):
-            _dirty[node_id] = ent
+    cg._write_node(node_id, _disk, fm, _content)
+    _ent = cg._node_entry(_disk, fm.get("layer"), fm, _content)
+    # 写点专有键：真源不含它，重建后叠加（不是「凭记忆补几键」）。
+    _ent["insight_state"] = final
+    # 落库走 `cg._stage`——索引条目写入的**单点**（`_dirty` + `_set_index_entry`
+    # 的桶计数与 stg 同钩）。旧形态手写两处（ent + _dirty），两处必然漂开；N133
+    # 当年的标脏诉求（读缓存 path_gen 不推进 ⇒ 同进程「verify 后读」拿旧值）由
+    # `_stage` 一并满足。
+    # **不下沉进 `_write_node`**（该口另有「只对账索引不落盘」的调用方，下沉会
+    # 凭空产生写入代际与自重载）。
+    cg._stage(node_id, _ent)
+    # issue #416（2026-10-16 DSH 端）：索引条目**由真源重建**，不再手写键子集。
+    # 旧形态只补 importance/tags/insight_state 三键，而 fm 刚写下的
+    # protected=True / protection_reason="insight_verified"（:295-296）**没有**
+    # 同步进条目 ⇒ `protect._fm` 对**非受保护层**不回退读文件（N213 逐字：恒落
+    # 三键 ⇒ 「缺键」判据恒假 ⇒ 100% 信任索引）⇒ 条目里的 None 被当「未标记」
+    # 采信 ⇒ 盘面写着 protected: true 的节点判 (False, '')，`cg.forget` 无需
+    # override 即软删（零前像、零保护审计行），且跨重启存活（走快照+日志）。
+    # **真源 ＝ MdCG._node_entry**（自述「_scan_nodes 与定向 upsert 共用的唯一
+    # 真源」）——由它重建整条 entry，真源将来加键本写点**自动跟上**；手写子集
+    # 无论补成 3 键还是 4 键，都只是「下一次漏」的形态（#192 同款教训）。
     _append(cg, {"action": "verify", "node_id": node_id, "state": final,
                  "decided": True, "reason": reason or "显式裁决",
                  "evidence": ev, "importance": fm.get("importance"),
@@ -331,7 +386,7 @@ def verify(cg, node_id=None, evidence=None, v_types=None, verdict=None,
             "evidence_count": len(fm["insight_evidence"]),
             "importance": fm.get("importance"),
             "protected": bool(fm.get("protected")),
-            "note": "verified 后重要度保底 %s 并置保护位" % IMPORTANCE_FLOOR}
+            "note": "verified 后重要度保底 %s 并置保护位" % VERIFY_IMPORTANCE_FLOOR}
 
 
 # ---------------------------------------------------------------- list / report
@@ -354,8 +409,38 @@ def list_events(cg, state=None, limit=0):
                     "created_at": fm.get("created_at"),
                     "evidence_count": len(fm.get("insight_evidence") or []),
                     "reason": fm.get("insight_reason")})
-    out.sort(key=lambda x: x.get("created_at") or 0)
-    return out[-int(limit):] if limit else out
+    def _ts_key(val):
+        if val is None or isinstance(val, bool):
+            return 0.0
+        try:
+            fv = float(val)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return fv if math.isfinite(fv) else 0.0
+
+    out.sort(key=lambda x: _ts_key(x.get("created_at")))
+    if limit is None:
+        return out
+    if isinstance(limit, bool):
+        raise ValueError(f"limit 不接受 bool：{limit!r}")
+    lim = int(limit)
+    if lim < 0:
+        return []
+    return out[-lim:] if lim > 0 else out
+
+
+def _coerce_finite_opt(val, name, *, allow_neg=True):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{name} 不接受 bool：{val!r}")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} 必须是有限数值：{val!r}") from exc
+    if not math.isfinite(fv) or (not allow_neg and fv < 0.0):
+        raise ValueError(f"{name} 必须是有限数值：{val!r}")
+    return fv
 
 
 # 生效条件：now 为 None/0 等假值时取 time.time()，window_days 为真值时按 now - window_days*86400 过滤 created_at；已裁决数 verified+falsified < CER_MIN_SAMPLES 时直接返回 cer/se/two_se/significant 为 None、layer_state="insufficient" 的结果，否则按 p=verified/denom 算出 se 与 significant，significant 为假时 p<0.3 取 degraded、否则 watch，significant 为真时 p≥0.5 取 reliable、否则 watch。
@@ -365,11 +450,22 @@ def report(cg, window_days=None, now=None):
     CER = verified /（verified + falsified）；显著性带宽 = 2×SE，
     SE = sqrt(p(1-p)/n)。层状态：reliable / watch / degraded / insufficient。
     """
-    now = float(now or time.time())
+    now_v = _coerce_finite_opt(now, "now")
+    now = float(now_v or time.time())
+    wd_v = _coerce_finite_opt(window_days, "window_days", allow_neg=False)
     events = list_events(cg)
-    if window_days:
-        lo = now - float(window_days) * 86400.0
-        events = [e for e in events if (e.get("created_at") or 0) >= lo]
+    if wd_v:
+        lo = now - wd_v * 86400.0
+        def _ev_ts(e):
+            v = e.get("created_at")
+            if v is None or isinstance(v, bool):
+                return 0.0
+            try:
+                fv = float(v)
+                return fv if math.isfinite(fv) else 0.0
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+        events = [e for e in events if _ev_ts(e) >= lo]
     n = len(events)
     verified = sum(1 for e in events if e["state"] == STATE_VERIFIED)
     falsified = sum(1 for e in events if e["state"] == STATE_FALSIFIED)
@@ -431,32 +527,55 @@ def outlook(cg, window_days=None, sample_limit=8, recent_days=7, now=None):
     诚实边界：本函数只做**结构描述与差距定位**，不判有效性、不替调用方下结论；
     样本不足或指标缺失时返回 None / 显式缺口，而不是编一个数。
     """
-    now = float(now or time.time())
+    from . import security as _sec
+    if isinstance(sample_limit, bool):
+        raise ValueError(f"sample_limit 不接受 bool：{sample_limit!r}")
+    sample_limit = max(0, int(sample_limit))
+    if isinstance(recent_days, bool):
+        raise ValueError(f"recent_days 不接受 bool：{recent_days!r}")
+    rd = float(recent_days)
+    if not math.isfinite(rd) or rd < 0.0:
+        raise ValueError(f"recent_days 必须是非负有限数：{recent_days!r}")
+    now_v = _coerce_finite_opt(now, "now")
+    now = float(now_v or time.time())
     nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}
-    total = len(nodes)
+    vis_items = [(nid, e) for nid, e in list(nodes.items())
+                 if _sec.current_node_visible(cg, nid, nodes)]
+    total = len(vis_items)
     layers, basis = {}, {}
     imps, protected, no_neg, recent = [], 0, 0, 0
-    lo_recent = now - float(recent_days) * 86400.0
+    lo_recent = now - rd * 86400.0
     hi_imp_unprotected = []
-    for nid, e in list(nodes.items()):
+    for nid, e in vis_items:
         e = e or {}
         layers[_layer_of(e)] = layers.get(_layer_of(e), 0) + 1
         b = str(e.get("verification_basis") or "unset")
         basis[b] = basis.get(b, 0) + 1
+        raw_iv = e.get("importance")
         try:
-            iv = float(e.get("importance") or 0.0)
-        except (TypeError, ValueError):
+            iv = 0.0 if (isinstance(raw_iv, bool) or raw_iv is None) else float(raw_iv)
+        except (TypeError, ValueError, OverflowError):
+            iv = 0.0
+        if not math.isfinite(iv):
             iv = 0.0
         imps.append(iv)
-        if e.get("protected"):
+        # #433：① `d1.protected` 此前只认 `protected` 位（窄：漏层保护与按分保护）⇒ 走条目口径单点；
+        # ② 「高重要度」门槛改引全仓单点 protect.AUTO_PROTECT_IMPORTANCE（0.70），
+        #    **不再用私有 0.9**（那会把 [0.70,0.90) 的受保护节点漏掉）。
+        if protect.is_protected_entry(e or {})[0]:
             protected += 1
-        elif iv >= IMPORTANCE_FLOOR:
+        elif iv >= protect.AUTO_PROTECT_IMPORTANCE:
             hi_imp_unprotected.append(nid)
         if not e.get("has_neg_conditions"):
             no_neg += 1
         ca = e.get("created_at")
-        if ca and float(ca) >= lo_recent:
-            recent += 1
+        if ca is not None and not isinstance(ca, bool):
+            try:
+                caf = float(ca)
+                if math.isfinite(caf) and caf >= lo_recent:
+                    recent += 1
+            except (TypeError, ValueError, OverflowError):
+                pass
 
     events = list_events(cg)
     pending = sum(1 for x in events if x["state"] == STATE_PENDING)

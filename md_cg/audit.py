@@ -93,6 +93,26 @@ POLICY_LIST_KEYS = ("forbidden", "required", "required_kinds", "required_labels"
 
 
 # 生效条件：rules 为 dict 时取 key 的**列表型**安全取值——list/tuple 原样浅拷贝，其余（标量/对象/None/缺键）一律返回空列表；rules 非 dict 亦返回空列表；恒不抛异常。
+
+# 生效条件：text 为待审正文、present 为已识别要素名列表时，返回「形似 # 要素：但未被识别」的行预览，
+# 形如 ["3 # 假设：功能名：…"]；最多 5 条（报错本身也不能长）。
+# 判据：行首 #+/空白 后 1–10 个非冒号字符 + 冒号；该键不在 present 内即视为未识别。
+def _unrecognized_ccg_lines(text, present, limit=5):
+    known = {str(x).strip() for x in (present or [])}
+    out = []
+    for ln, line in enumerate(str(text or "").splitlines(), 1):
+        m = re.match(r"^\s*#+\s*([^：:\s]{1,10})[：:]", line)
+        if not m:
+            continue
+        key = m.group(1).strip()
+        if not key or key in known:
+            continue
+        out.append("%d %s" % (ln, line.strip()[:20]))
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _policy_list(rules, key):
     """列表型键的**安全**取值（纵深防御，不是可用性判据）。
 
@@ -295,12 +315,21 @@ def _rule_check(text, rules, kind="text"):
     required = [r for r in _policy_list(rules, "required") if r]
     if not forbidden and not required:
         return DEFER, "未配置合规/纪律规则（MDCG_POLICY_FILE），无法判定", None
-    for pat in forbidden:
+    for idx, pat in enumerate(forbidden):
         try:
-            if re.search(pat, text):
-                return REJECT, f"命中禁止规则：{pat}", None
+            m = re.search(pat, text)
         except re.error:
             continue
+        if m:
+            # issue #997：只给正则，写入方只能对着它反推自己撞了哪条。
+            # 回显「规则序号 + 命中片段」——但**片段截断**：整段凭据再回显一次，
+            # 等于把它又抄进对话/日志（与本文件 338 行「占位符只带禁表序号，不带原文」同向）。
+            hit = str(m.group(0) or "").strip()
+            preview = hit[:10] + ("…" if len(hit) > 10 else "")
+            return (REJECT,
+                    "命中禁止规则 #%d：%s；命中片段「%s」（共 %d 字符，截断不回显全文）"
+                    % (idx, pat, preview, len(hit)),
+                    None)
     kinds = [str(k) for k in _policy_list(rules, "required_kinds") if str(k)]
     req_active = bool(required) and (not kinds or str(kind) in kinds)
     if req_active:
@@ -316,10 +345,22 @@ def _rule_check(text, rules, kind="text"):
             except re.error:
                 continue
         if missing_patterns:
+            # issue #997：只给并列清单，写入方看不出解析成功了几项、卡在哪一行。
+            # 补两项：已识别要素、未识别行预览（形如 "3 # 假设：功能名：…"）。
+            present = [str(labels[i]) if labels and i < len(labels) else str(required[i])
+                       for i, pat in enumerate(required) if pat not in missing_patterns]
+            odd = _unrecognized_ccg_lines(text, present)
+            extra = []
+            if present:
+                extra.append("已识别：" + "、".join(present))
+            if odd:
+                extra.append("未识别行：" + "；".join(odd))
+            tail = ("（" + "；".join(extra) + "）") if extra else ""
             return (REJECT,
-                    "缺少必需要素：%s（补齐后重写即可，本条未入库）"
-                    % "、".join(missing),
-                    {"missing": missing, "missing_patterns": missing_patterns})
+                    "缺少必需要素：%s%s（补齐后重写即可，本条未入库）"
+                    % ("、".join(missing), tail),
+                    {"missing": missing, "missing_patterns": missing_patterns,
+                     "recognized": present, "unrecognized_lines": odd})
     if not required:
         return (ACCEPT,
                 f"通过 {len(forbidden)} 条禁止规则（未配置必需规则）", None)
@@ -331,6 +372,27 @@ def _rule_check(text, rules, kind="text"):
 
 
 # 生效条件：rules 为 None 时回落 load_rulebook()；对 rules["forbidden"] 经 _policy_list 取值（非列表取值当空列表，不按字符建规则）去空后的每条模式求出全部命中跨度，按跨度合并（重叠/相邻者合并、占位符取其中**最先声明**那条规则的序号）后整段替换为「[已过滤:禁表#i]」，返回替换后的文本；非法正则跳过不抛错；无命中时原样返回 text。
+_HIT_PREVIEW_RE = re.compile(r"(命中片段「)[^」]*(」)")
+
+
+# 生效条件：text 为字符串且含 #997 的「命中片段「…」」回显时，把片段替换成占位；无该形态（含非字符串）原样返回。
+def strip_hit_preview(text, placeholder="[已隐去]"):
+    """把证据里的**命中片段回显**换成占位符——落进负记忆之前用（2026-11-22 实测）。
+
+    为什么需要：`check_policy` 为帮写入方定位撞了哪条规则，在 evidence 里回显命中片段的前 10 字
+    （#997）。这个回显给**调用方**没问题（正文本来就在他手里），但 REJECT 分支把同一段 evidence
+    原样交给 `cg.add_rejected` 落盘 ⇒ 凭据前 10 字以「截断残片」形式进了 rejected/，
+    #43「命中片段不得随负记忆落盘」被绕开一条。确定性证据（2026-11-22）：
+    `python -X utf8 -m md_cg.test_rejected_redact` 的 R2 在 `rejected/rej_*.md` 里命中 `tk_01234`，
+    该片段正是 evidence 中「tk_0123456…」的前缀；R2 的其余通路（正文脱敏后截断）本来是绿的。
+
+    口径：占位后仍保留「共 N 字符」，规则序号与长度都在，审计可用；原文一格不留。
+    """
+    if not isinstance(text, str) or "命中片段「" not in text:
+        return text
+    return _HIT_PREVIEW_RE.sub(lambda m: m.group(1) + placeholder + m.group(2), text)
+
+
 def redact_forbidden(text, rules=None):
     """把命中禁止规则的片段替换成占位符——负记忆（rejected）落盘前用。
 
@@ -451,12 +513,24 @@ def _verify_code(payload, ctx):
         return _verdict(REJECT, "code", f"语法错误 L{exc.lineno}: {exc.msg}")
     n_def = sum(isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                 for x in ast.walk(tree))
+    # 禁表面（2026-10-19 外部实测）：此前本验证器只做 AST，**从不调用 _rule_check**
+    # ⇒ forbidden（凭据形态）对 content_kind=code 形同不存在，`sk-`/`AKIA`/`ghp_`/
+    # 私钥块等以 ACCEPT 明文落盘，且无令牌 guest 经 cg(op=read) 可读回。
+    # 而 `_rule_check` 的契约（见其 docstring）与 data/policy.json 的 `_note` 都写明
+    # 「forbidden 对所有 content_kind 恒生效」——本调用是让实现对齐该契约。
+    # 位置在 AST 之后：语法都不成立的正文不必再跑禁表；Reject 后由 _gate_audit 的
+    # 既有 REJECT 分支统一脱敏，不在此处重复打码。
+    _st, _ev, _dt = _rule_check(src, ctx.get("rules") or load_rulebook(), "code")
+    if _st == REJECT:
+        return _verdict(REJECT, "code", f"纪律不合规：{_ev}", _dt)
     # P2-18（批次 30，外部审查报告）：test_cmd 只允许服务端 env 配置——
     # payload 是模型可控输入面，一旦接到工具参数顶层即为 RCE 注入点。
     cmd = os.environ.get("MDCG_CODE_TEST_CMD")
     if not cmd:
+        _tail = "" if _st == ACCEPT else f"（禁表：{_ev}）"
         return _verdict(ACCEPT, "code",
-                        f"AST 解析通过（{n_def} 个定义）；未配置 test_cmd，仅静态验证")
+                        f"AST 解析通过（{n_def} 个定义）；未配置 test_cmd，仅静态验证"
+                        + _tail)
     try:
         argv = shlex.split(cmd)
     except ValueError as exc:
@@ -479,7 +553,8 @@ def _verify_code(payload, ctx):
         # ——超时**不吞**（issue #63）。
         return _verdict(DEFER, "code", f"测试无法执行：{type(exc).__name__}: {exc}")
     if p.returncode == 0:
-        return _verdict(ACCEPT, "code", f"实测通过：{cmd}")
+        _tail = "" if _st == ACCEPT else f"（禁表：{_ev}）"
+        return _verdict(ACCEPT, "code", f"实测通过：{cmd}" + _tail)
     tail = ((p.stdout or "")[-300:] + (p.stderr or "")[-300:]).strip()
     return _verdict(REJECT, "code", f"实测失败 rc={p.returncode}：{tail}")
 
@@ -662,7 +737,14 @@ register_verifier("code", _verify_code)
 # image_desc / work_done 的**能力**由外部模块注入（见上）。未注入时 DEFER——
 # 诚实说明缺什么，绝不假装通过。
 register_verifier("image_desc", _pending("image_desc", "未注入识图验证器（需视觉能力）"))
-register_verifier("work_done", _pending("work_done", "未注入验收器（需验收标准）"))
+# work_done（2026-10-24）：由「未注入恒 DEFER」改为**内建验收器**。
+# 理由：外部注入依赖 MDCG_VERIFIER_MODULES，而该 env 未被宿主进程继承时验收器
+# 根本不生效（实测：setx 写入注册表，运行中的 DSH 及其子进程读不到）。内建后
+# 不依赖任何环境变量，判据在版本库里可审、可回滚。
+# 判据见 condaccept（V1 条件空间 / V2 证据可回溯 / V4 同槽冲突；V3/V5 只读旁证）。
+# 回滚开关：MDCG_WORKDONE_ACCEPT=observe → 恒 DEFER（回到旧行为）。
+from . import condaccept as _condaccept            # noqa: E402  (尾部注册区；condaccept 不导入 audit，无环)
+register_verifier("work_done", _condaccept.verify_work_done, override=True)
 # ccg_marks：闸门本身不是「能力」而是**准入判据**——只认编外单元的裁决
 # （unit_verdict + verifier）；无裁决时探测复核通道（蜂巢→配置→子代理）并给出
 # 下一步，恒不假装通过。真实复核由外部单元完成，认知图只负责记账。

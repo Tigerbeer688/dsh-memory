@@ -443,8 +443,13 @@ def g_e():
 
 
 # ---------------------------------------------------------------- F 调用方枚举与逐类读数
+# 2026-10-27 同步（perf: protect.stats 改条目口径）：`stats()` 不再直接调
+# `is_protected(cg, nid)`，改调同源的 `is_protected_entry(entry)`（读索引免读盘），
+# 故 protect.py 的 `is_protected(` 调用点 3 → 2、总数 7 → 6。**守卫语义不变**：
+# 任何**新增**的 `is_protected(` 直接调用方仍会因本表未同步而转红。条目口径与
+# 逐节点口径的等价性另由 `md_cg/test_protect_stats_parity.py` 钉住（含性能护栏）。
 _CALLSITES = {
-    "protect.py": (3, "guard_forget:262 / guard_move:274 / stats:408"),
+    "protect.py": (2, "guard_forget:455 / guard_move:467"),
     "mcp_server.py": (1, "_protect_call action=check:1216"),
     "scrub.py": (2, "apply skip_protected:665 / _apply_offset skip:728"),
     "self_state.py": (1, "check 8 保护一致:865"),
@@ -465,8 +470,9 @@ def g_f():
         ok(len(lines) == want,
            "F1 %s 的 is_protected( 调用点 == %d（%s）" % (fn, want, label),
            lines)
-    ok(total == 7,
-       "F1+ 全部非测试调用点恰 7 处（枚举完备性——新增调用方须同步本表）",
+    ok(total == 6,
+       "F1+ 全部非测试调用点恰 6 处（枚举完备性——新增调用方须同步本表；"
+       "stats 已改条目口径，见 _CALLSITES 顶部注）",
        total)
     with _cg("a_heur") as cg:
         row_a = (protect.is_protected(cg, "a_heur"),
@@ -528,23 +534,22 @@ _SRC_MUTATIONS = (
     # + E7（stats 聚合）+ F2 a_heur 行。存量/对照/位面全不红——闸只加宽
     # heuristic 一态，恰证语义按来源分叉。
     ("heuristic 也认保护（m1）",
-     '(_src is None or _src == "hint")',
-     '(_src is None or _src == "hint" or _src == "heuristic")',
+     '(_src is None or _hint_ok)',
+     '(_src is None or _hint_ok or _src == "heuristic")',
      11),
     # 契约 G②：缺省键也判不认（「缺省即不认」被禁的缺陷形态）。红 10
     # （实测 2026-10-02）：A6（同分缺省对照）+ B1/B2/B3/B5/B6（存量零回归
     # 锚 5——B4 走 guard_overwrite 放行不受影响）+ E4/E6（b_legacy 行两格，
     # E5 走 guard_overwrite 不红）+ E7（stats 聚合）+ F2 b_legacy 行。
     ("缺省键也判不认（m2，禁用缺陷形态）",
-     '(_src is None or _src == "hint")',
-     '(_src == "hint")',
+     '(_src is None or _hint_ok)',
+     '(_src == "hint" and _confirmed)',
      10),
     # 契约 G③：按分分支整支删除。红 10（实测同 m2 构成）：A6 + B1/B2/B3/
     # B5/B6 + E4/E6 + E7 + F2 b_legacy 行——A/B 同红（A 经 A6 对照；
     # a_heur 行不红，因启发式改后本就 False，整支删除不改变其读数）。
     ("按分整支删除（m3）",
-     '    _src = fm.get("importance_source")\n'
-     '    if imp >= AUTO_PROTECT_IMPORTANCE and (_src is None or _src == "hint"):\n'
+     '    if imp >= AUTO_PROTECT_IMPORTANCE and (_src is None or _hint_ok):\n'
      '        return True, f"重要性保护：importance={imp:.2f}≥{AUTO_PROTECT_IMPORTANCE}"',
      '    pass',
      10),
@@ -558,13 +563,15 @@ _ANCHORS_BANNED = (
 )
 _ANCHORS_REQUIRED = (
     ("is_protected", '_src = fm.get("importance_source")'),
-    ("is_protected", 'and (_src is None or _src == "hint"):'),
+    ("is_protected", 'and (_src is None or _hint_ok):'),
 )
 
 
 def _fn_src(target):
+    # U01 批（#431/#432/#468）：判据本体从 is_protected 移入 is_protected_entry
+    # （is_protected 改为委派同一函数）⇒ 变异/锚点一律对准**真源所在函数**。
     if target == "is_protected":
-        return inspect.getsource(protect.is_protected)
+        return inspect.getsource(protect.is_protected_entry)
     raise KeyError(target)
 
 
@@ -595,12 +602,12 @@ def _patched_ctx(old, new):
     mutated = src.replace(old, new)
     ns = dict(vars(protect))
     exec(compile(mutated, "i50e_mut.py", "exec"), ns)
-    live = protect.is_protected
-    protect.is_protected = ns["is_protected"]
+    live = protect.is_protected_entry
+    protect.is_protected_entry = ns["is_protected_entry"]
     try:
         yield
     finally:
-        protect.is_protected = live
+        protect.is_protected_entry = live
 
 
 def _mutate_mode():

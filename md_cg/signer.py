@@ -35,10 +35,11 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 
 from .datapath import aux_root
-from .fsutil import publish
+from .fsutil import FileLock, atomic_write, publish
 
 SIGNER_ENV = "MDCG_SIGNER"
 SIGNER_MODULE_ENV = "MDCG_SIGNER_MODULE"
@@ -212,7 +213,6 @@ def _autoload():
     mod = (os.environ.get(SIGNER_MODULE_ENV) or "").strip()
     if not mod or mod in _LOADED_MODULES:
         return
-    _LOADED_MODULES.add(mod)
     try:
         m = importlib.import_module(mod)
     except Exception as e:                     # 加载失败不静默：留给调用方判定
@@ -221,6 +221,7 @@ def _autoload():
     if not callable(reg):
         raise SignerError(f"签名器模块 {mod} 未提供 register()")
     reg()
+    _LOADED_MODULES.add(mod)
 
 
 # 生效条件：name 去空白后非空（为空取 default_name()）且该名已在 _REGISTRY 时构造实例，实例须具备可调用的 sign/verify 否则抛 SignerError；factory 形参含 key_file 时以 key_file 传入构造。
@@ -264,7 +265,7 @@ def key_file_path(path: str = None) -> str:
     return path or os.environ.get(KEY_FILE_ENV) or DEFAULT_KEY_FILE
 
 
-# 生效条件：key_file_path(path) 处可读出非空内容时返回该内容 bytes，否则生成 secrets.token_urlsafe(32) 密钥、经 save_key 落盘后返回该密钥。
+# 生效条件：key_file_path(path) 处可读出非空内容时返回该内容 bytes，否则持 FileLock 原子独占首建并落盘 secrets.token_urlsafe(32) 密钥后返回该密钥。
 def load_key(path: str = None) -> bytes:
     p = key_file_path(path)
     if os.path.exists(p):
@@ -272,23 +273,49 @@ def load_key(path: str = None) -> bytes:
             raw = f.read().strip()
         if raw:
             return raw
-    key = secrets.token_urlsafe(32).encode("utf-8")
-    save_key(key, p)
-    return key
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    with FileLock(p, timeout=10.0, strict=True):
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                raw = f.read().strip()
+            if raw:
+                return raw
+        key = secrets.token_urlsafe(32).encode("utf-8")
+        save_key(key, p)
+        return key
 
 
-# 生效条件：key 为 bytes 时原样写、否则 str(key).encode('utf-8')，写入 key_file_path(path) 同目录的临时文件后 publish（带 Windows 短重试的 os.replace）覆盖到该路径并返回它。
+# 生效条件：key 为 bytes 时原样写、否则 str(key).encode('utf-8')，写入 key_file_path(path) 同目录的 0o600 唯一临时文件并 fsync 后 publish（带 Windows 短重试的 os.replace）覆盖到该路径并返回它。
 def save_key(key: bytes, path: str = None) -> str:
     p = key_file_path(path)
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-    tmp = p + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(key if isinstance(key, bytes) else str(key).encode("utf-8"))
+    d = os.path.dirname(os.path.abspath(p)) or "."
+    os.makedirs(d, exist_ok=True)
+    data = key if isinstance(key, bytes) else str(key).encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(p) + ".tmp-", dir=d)
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    publish(tmp, p)
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        publish(tmp, p)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return p
 
 
@@ -318,50 +345,94 @@ def _normalize(pol: dict) -> dict:
     return out
 
 
-# 生效条件：显式 path 非空即返回该 path，否则返回环境变量 SIGNERS_FILE_ENV 的值，两者皆空返回 DEFAULT_SIGNERS_FILE。
+# 生效条件：path 为假值时返回环境变量 SIGNERS_FILE_ENV 或 DEFAULT_SIGNERS_FILE（受信面单点，不设闸）；path 非空时归一为绝对路径 norm，须以 .json 结尾（格式闸）且 realpath(norm) 位于受信目录 realpath(dirname(已配置路径)) 之下（os.path.commonpath 判定；跨盘符的 ValueError 按越界处理），越界即 raise ValueError（消息含两侧路径与 #279），全部通过时返回 norm（不返回原串）。
 def signers_file(path: str = None) -> str:
-    return path or os.environ.get(SIGNERS_FILE_ENV) or DEFAULT_SIGNERS_FILE
+    """策略文件路径解析——issue #279 路径闸（realpath 受信目录）。
+
+    判据：显式 path 先归一（abspath）为 norm，再要求
+    realpath(norm) 落在受信目录 = realpath(dirname(环境变量或缺省的
+    已配置路径)) 之下（os.path.commonpath 判定；跨盘符触发的
+    commonpath ValueError 按越界处理——不同盘必然越界）。
+
+    `.json` 后缀只是**格式闸**；路径闸由 realpath+commonpath 承担——
+    后缀挡不住 `<受信>/ok.json/../../evil.json` 穿越与 symlink/junction
+    指向任意目标，realpath+commonpath 能挡。返回 **norm**（归一化后的
+    受信形态），不返回原串——旧实现算了 norm 却把原串返回，校验成了
+    对控制流零影响的死代码（值守 #316/#279 审阅结论）。
+
+    env 与缺省路径是运维侧受信面（MCP 参数改不动进程环境），
+    不设闸、逐位返回原值。
+    """
+    configured = os.environ.get(SIGNERS_FILE_ENV) or DEFAULT_SIGNERS_FILE
+    if not path:
+        return configured
+    norm = os.path.abspath(str(path))
+    if not norm.endswith(".json"):
+        raise ValueError(
+            f"#279 signers_file 只接受 .json 策略文件（实测 {norm!r}）"
+            "——后缀只是格式闸，不得经参数读写任意文件")
+    real = os.path.realpath(norm)
+    trusted = os.path.realpath(os.path.dirname(os.path.abspath(configured)))
+    try:
+        inside = (os.path.commonpath([os.path.normcase(real),
+                                      os.path.normcase(trusted)])
+                  == os.path.normcase(trusted))
+    except ValueError:
+        inside = False  # 跨盘符（Windows 不同盘）/ UNC 混形：必然越界
+    if not inside:
+        raise ValueError(
+            f"#279 signers_file 路径越界：{norm!r}（realpath → {real!r}）"
+            f" 不在受信目录 {trusted!r}"
+            f"（dirname(已配置路径 {configured!r})）之下"
+            "——不得经参数读写受信目录外的文件")
+    return norm
 
 
 # 生效条件：signers_file(path) 处可读出 dict 时补上缺省 schema/subsystems 后返回该 dict，否则返回 {'schema': SCHEMA, 'default_signer': DEFAULT_SIGNER, 'subsystems': {}, 'updated_at': None}。
 def load_policies(path: str = None) -> dict:
-    p = signers_file(path)
-    if os.path.exists(p):
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            if isinstance(d, dict):
-                d.setdefault("schema", SCHEMA)
-                d.setdefault("subsystems", {})
-                return d
-        except (OSError, ValueError):
-            pass
+    return _read_policies(signers_file(path))
+
+
+def _read_policies(p: str, *, for_update=False) -> dict:
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or not isinstance(d.get("subsystems", {}), dict):
+            raise ValueError("签名策略格式错误")
+        d.setdefault("schema", SCHEMA)
+        d.setdefault("subsystems", {})
+        return d
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        if for_update:
+            raise SignerError("无法读取当前签名策略，未更新") from exc
     return {"schema": SCHEMA, "default_signer": DEFAULT_SIGNER,
             "subsystems": {}, "updated_at": None}
 
 
 # 生效条件：data 传入任意映射即被 dict(data) 浅拷贝并覆写 schema/updated_at 后写入 signers_file(path)（path 为假值时由 signers_file(path) 决定路径）。
 def save_policies(data: dict, path: str = None) -> str:
-    p = signers_file(path)
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    p = os.path.realpath(signers_file(path))
+    with FileLock(p, strict=True):
+        _write_policies(data, p)
+    return p
+
+
+def _write_policies(data: dict, p: str) -> None:
     data = dict(data)
     data["schema"] = SCHEMA
     data["updated_at"] = time.time()
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    publish(tmp, p)
-    return p
+    atomic_write(p, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
 
 
 # 生效条件：subsystem 为假值（None/空串）时按空串键在 d.get("subsystems") or {} 中查策略，取不到则用默认策略，且 out["signer"] 为假值时回落 d.get("default_signer") or DEFAULT_SIGNER。
 def policy_for(subsystem: str = None, path: str = None) -> dict:
     """取子系统策略；未声明则用默认（`default_signer` + handshake 签名）。"""
-    d = load_policies(path)
+    return _policy_for(load_policies(path), subsystem)
+
+
+def _policy_for(d: dict, subsystem: str) -> dict:
     pol = (d.get("subsystems") or {}).get(subsystem or "") or {}
     out = _normalize(pol)
     if not out.get("signer"):
@@ -371,28 +442,83 @@ def policy_for(subsystem: str = None, path: str = None) -> dict:
 
 
 # 生效条件：subsystem 为假值（None/空串）时抛 SignerError("子系统名不能为空")；否则 kw 中非 None 项合并进该子系统策略并落盘，且 kw.get("default_signer") 为真值时同时更新 d["default_signer"]。
-def set_policy(subsystem: str, path: str = None, **kw) -> dict:
+_FAIL_RANK = {"degrade": 0, "isolate": 1, "reject": 2}
+
+
+def weaker_than(pol: dict, base: dict) -> str:
+    """pol 相对 base 是否**更松**（issue #167）：更松返回原因串，否则 ''。
+
+    验签要求单调性的**唯一判据单点**（只能更严不能更松），供 import / observe /
+    policy set 三处闸共用——三处各写一份判据必然漂开（本仓既有教训）。
+    """
+    if not isinstance(pol, dict) or not isinstance(base, dict):
+        return ""
+    if (bool(base.get("require_peer_signature"))
+            and not bool(pol.get("require_peer_signature"))):
+        return "require_peer_signature 由 True 变 False"
+    if (_FAIL_RANK.get(pol.get("on_verify_fail"), 0)
+            < _FAIL_RANK.get(base.get("on_verify_fail"), 0)):
+        return ("on_verify_fail 由 %s 降为 %s"
+                % (base.get("on_verify_fail"), pol.get("on_verify_fail")))
+    if "sign_on" in base and "sign_on" in pol:
+        base_on = _normalize({"sign_on": base.get("sign_on")})["sign_on"]
+        pol_on = _normalize({"sign_on": pol.get("sign_on")})["sign_on"]
+        removed = sorted(set(base_on) - set(pol_on))
+        if removed:
+            return "sign_on 移除了 %s" % ",".join(removed)
+    return ""
+
+
+def loosening(subsystem: str, path: str = None, **kw) -> str:
+    """按 set_policy 的**同一合并口径**预判「新策略相对现行策略是否放宽」。
+
+    放宽返回原因串，否则 ''。更换 signer / default_signer（换验签实现）按放宽处理
+    （保守侧：要求管理权）。本函数**不写盘、无副作用**；`set_policy` 仍是唯一落盘点。
+    """
+    return _loosening(load_policies(path), subsystem, kw)
+
+
+def _loosening(d: dict, subsystem: str, kw: dict) -> str:
+    cur = _policy_for(d, subsystem)
+    new = {k: v for k, v in kw.items() if v is not None and k != "path"}
+    cur_default = d.get("default_signer") or DEFAULT_SIGNER
+    if new.get("default_signer") and new["default_signer"] != cur_default:
+        return "default_signer 由 %s 换为 %s" % (cur_default, new["default_signer"])
+    if "signer" in new and new["signer"] != cur.get("signer"):
+        return "signer 由 %s 换为 %s" % (cur.get("signer"), new["signer"])
+    nxt = dict(cur)
+    nxt.update(new)
+    return weaker_than(nxt, cur)
+
+
+def set_policy(subsystem: str, path: str = None, *, require_admin=None, **kw) -> dict:
     """声明/更新子系统签名策略——**这是智能体行使 D-4 的入口**。"""
     if not subsystem:
         raise SignerError("子系统名不能为空")
-    d = load_policies(path)
-    cur = (d["subsystems"].get(subsystem) or {})
-    cur.update({k: v for k, v in kw.items() if v is not None})
-    d["subsystems"][subsystem] = _normalize(cur)
-    if kw.get("default_signer"):
-        d["default_signer"] = kw["default_signer"]
-    save_policies(d, path)
-    return {"ok": True, "subsystem": subsystem,
-            "policy": policy_for(subsystem, path),
-            "file": signers_file(path)}
+    p = os.path.realpath(signers_file(path))
+    with FileLock(p, strict=True):
+        d = _read_policies(p, for_update=True)
+        if require_admin is not None:
+            why = _loosening(d, subsystem, kw)
+            if why:
+                require_admin("link/policy 放宽签名策略：%s" % why)
+        cur = dict(d["subsystems"].get(subsystem) or {})
+        cur.update({k: v for k, v in kw.items() if v is not None})
+        d["subsystems"][subsystem] = _normalize(cur)
+        if kw.get("default_signer"):
+            d["default_signer"] = kw["default_signer"]
+        _write_policies(d, p)
+        return {"ok": True, "subsystem": subsystem, "policy": _policy_for(d, subsystem), "file": p}
 
 
 # 生效条件：subsystem 命中 d.get("subsystems") 的键（含空串）时才弹出并 save_policies 落盘；未命中则不写盘，两种情况都返回 ok=True 与 sorted(d.get("subsystems") or {})。
 def remove_policy(subsystem: str, path: str = None) -> dict:
-    d = load_policies(path)
-    if subsystem in (d.get("subsystems") or {}):
-        d["subsystems"].pop(subsystem)
-        save_policies(d, path)
+    p = os.path.realpath(signers_file(path))
+    with FileLock(p, strict=True):
+        d = _read_policies(p, for_update=True)
+        if subsystem in (d.get("subsystems") or {}):
+            d["subsystems"].pop(subsystem)
+            _write_policies(d, p)
     return {"ok": True, "subsystem": subsystem,
             "subsystems": sorted(d.get("subsystems") or {})}
 

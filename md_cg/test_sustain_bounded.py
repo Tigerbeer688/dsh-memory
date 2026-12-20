@@ -53,6 +53,13 @@ import ast
 import contextlib
 import io
 import os
+
+# issue #1011 附带（2026-11-22）：本模块用 0.05 s 级间隔测**档位节奏**，
+# 而宿主机 env 里可能挂着 MDCG_TICK_HOOK（运维注入：每次 tick 起一个 python 子进程，
+# 实测约 0.5 s）⇒ 循环被拖成「只跑过 beat 一档」而整片判红（属环境副作用，非被测行为）。
+# 与 run_tests._SESSION_ENV_STRIP 同口径：测试进程内剔除，守卫断言的仍是产品行为。
+os.environ.pop("MDCG_TICK_HOOK", None)
+
 import shutil
 import subprocess
 import sys
@@ -311,8 +318,36 @@ def t3():
        and "RuntimeError: t3-fail-once" in lp.last_tick_error.get("error", ""),
        "T3c  异常**不再全静默**：last_tick_error 记 {档名, 类名+摘要}",
        lp.last_tick_error)
-    ok(lp.last_tick_done is not None and lp.last_tick_done.get("ok") is False,
-       "T3d  last_tick_done 记 ok=False（失败档）", lp.last_tick_done)
+    # issue #213 Q9（2026-10-13 DSH 端）：原 T3d 断言「最近一档 == 失败档」，
+    # 即 last_tick_done.get("ok") is False——该断言**结构性竞态**，不是负载敏感。
+    # 机理：_run 是**单线程顺序**执行（beat→heal→scrub→evolve→tidy→sleep，
+    # 固定次序，同一轮内逐个判到期）。heal(0.15s) 与 scrub(0.3s) 同轮到期时，
+    # **scrub 必然在 heal 之后写 last_tick_done**，把 heal 的 ok=False 覆盖成
+    # ok=True。故最后一档是 heal 还是 scrub，只取决于 stop() 落在哪——
+    # 实测扫 14 个 stop 时刻，**6 个失败**（0.5/0.6/0.9/1.0/1.3/1.4s）。
+    # 更正原判读：「残留的 scrub 任务抢先落 ok=True」不成立——**没有第二个任务**，
+    # 循环里各档就是同一线程按序跑的；错的不是执行体，是断言把「最后一档必为
+    # heal」当成了不变式，而循环从不保证这一点。
+    # 改法：钉**可从日志交叉核验**的不变式——last_tick_done 必须等于日志里最后
+    # 跑过的那一档，且 ok 必须与该档真实结局一致（heal 必失败、scrub 必成功）。
+    # 判别力不降反升：错配 / 漏记 / ok 翻转都会转红；且不再依赖 stop 时刻。
+    _last_name = log[-1][0] if log else None
+    _ltd = lp.last_tick_done
+    ok(_ltd is not None and _ltd.get("name") == _last_name,
+       "T3d  last_tick_done 与最后跑过的一档一致（%s）" % _last_name, _ltd)
+    ok(_ltd is not None and _ltd.get("ok") is (_last_name != "heal"),
+       "T3d2 ok 与该档真实结局一致（heal 必失败 ⇒ ok=False）", _ltd)
+    # 失败档「不静默」的**无条件**判据（不依赖调度次序）：直接驱动一档必失败的
+    # wrapped tick，出口必须落 ok=False——原 T3d 想钉的就是这条，此处确定性钉死。
+    lp._wrap_ticks()
+    def _boom():
+        raise RuntimeError("t3-direct")
+    lp._wrap_tick("heal", _boom)()
+    ok(lp.last_tick_done is not None
+       and lp.last_tick_done.get("name") == "heal"
+       and lp.last_tick_done.get("ok") is False,
+       "T3d3 失败档出口必记 ok=False（确定性：直接驱动，不依赖调度）",
+       lp.last_tick_done)
 
 
 # ---------------------------------------------------------------- T4
@@ -327,6 +362,16 @@ def t4():
         seen["stamp"] = SUS.read_stamp(lp.name, lp.d)
 
     lp._wrap_tick("scrub", fn)()
+    # #1090：第七档 intent 也必须共享同一进度/异常包装闭集。
+    ok(lp.last_tick_done is not None and lp.last_tick_done.get("name") == "scrub"
+       and lp.last_tick_done.get("ok") is True,
+       "T4b2 tick 出口记 last_tick_done={name, t, ok}", lp.last_tick_done)
+    intent_seen = {}
+    lp._tick_intent = lambda: intent_seen.update(intent="ran")
+    lp._wrap_ticks()
+    lp._tick_intent()
+    ok(intent_seen.get("intent") == "ran" and lp.last_tick_done.get("name") == "intent",
+       "T4-intent #1090 intent 档纳入进度闭集", lp.last_tick_done)
     ct = seen.get("mem") or {}
     ok(ct.get("name") == "scrub" and "started_at" in ct
        and ct.get("pid") == os.getpid(),
@@ -338,10 +383,10 @@ def t4():
     ok(lp.current_tick is None,
        "T4b  tick 出口清 current_tick", lp.current_tick)
     ok(lp.last_tick_done is not None
-       and lp.last_tick_done.get("name") == "scrub"
+       and lp.last_tick_done.get("name") == "intent"
        and lp.last_tick_done.get("ok") is True
        and "t" in lp.last_tick_done,
-       "T4b2 tick 出口记 last_tick_done={name, t, ok}", lp.last_tick_done)
+       "T4-intent 入口/出口进度字段齐全", lp.last_tick_done)
 
     lp._wrap_tick("heal", lambda: (_ for _ in ()).throw(ValueError("t4-e")))()
     ok(lp.last_tick_error is not None

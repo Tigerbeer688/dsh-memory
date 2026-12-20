@@ -29,7 +29,10 @@
                          「负条件一票否决」因子，过严误杀共享主题词的合格负条件，
                          已撤销——自否定职责由 no_conflict 承担）；
          · neg_separated 以「不适用条件」为查询 → 应触发条件级负路由，且负条件与正文
-                         低相关（负条件必须是「域外」的，不能把知识本身否定掉）；
+                         低相关（负条件必须是「域外」的，不能把知识本身否定掉）。
+                         ★ issue #278：该「域外」与闸门 1 的 grounding>=0.34 方向相反，
+                         二者夹出**窄缝**——负条件须「复用正文领域名词 + 换场景短语」，
+                         **完全域外会被闸门 1 丢光**（neg_dropped_all）。详见 replay_check；
          · no_conflict   生效条件与不适用条件不得互相覆盖。
        三者同时成立才算「条件稳定」。（对应「回放 / 断言 / 回归」）
        闸门 2 前另设**负条件两态拦截**（issue #64，见 consolidate 主流程）：
@@ -88,7 +91,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import crypto, evolution, nodefile, routing
+from . import crypto, evolution, nodefile, protect, routing
 from .fsutil import append_jsonl
 from .mdcg import BUCKETED_LAYERS, bigrams, expand_query_terms_weighted
 from .readcache import direct_read
@@ -533,6 +536,73 @@ def grounding_filter(cand: dict, body: str, thresholds: dict = None):
     return kept, detail
 
 
+#: 词面覆盖率阈值（issue #278）。**本阈值现在只管 L2（与生效条件/已有知识重复），
+#: 不再管「与正文域外」** —— 修前它同时充当「负条件必须域外」的闸，与 prompt 的「邻近易混」
+#: 互斥；#278 (c) 分层后该语义移到 L2（no_conflict）。原文见下方 replay_check 内注释。
+#: 原说明：neg_separated 的「负条件与正文最大词面覆盖率」阈值。本模块自己的注释
+#: （见下方 replay_check 内 `⚠ 改 0.34 …或下面这个 0.5 都会平移窗口`）**已承认它是旋钮**，
+#: 却硬编码在函数体内 ⇒ 按库特性调参必须改源码。此处暴露为环境变量，**默认仍 0.5**
+#: （取值不变 ⇒ 行为逐位不变；只把「调参要改源码」变成「调参要设环境变量」）。
+_REPLAY_NEG_MAX_DEFAULT = 0.5
+_REPLAY_NEG_MAX_ENV = "MDCG_REPLAY_NEG_MAX_COVERAGE"
+
+
+# 生效条件：环境变量 MDCG_REPLAY_NEG_MAX_COVERAGE 可解析为正浮点时返回它，否则返回默认 0.5；
+# 不做 IO、不看库内容。
+def _neg_max_coverage() -> float:
+    """neg_separated 的覆盖率阈值（issue #278：唯一读取点）。"""
+    raw = os.environ.get(_REPLAY_NEG_MAX_ENV)
+    if raw:
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return _REPLAY_NEG_MAX_DEFAULT
+        if v > 0:
+            return v
+    return _REPLAY_NEG_MAX_DEFAULT
+
+
+
+# 生效条件：neg_terms 非空且 body 非空时，把负条件与正文各自归一（小写、去空白与标点）后比对——
+# 归一后的负条件长度 ≥ 4 且**是正文的连续子串**，或二者的最长连续公共子串覆盖负条件的
+# ≥ 90% 且长度 ≥ 6 时返回 True（＝复述）；否则返回 False。
+def _neg_echo(neg_terms, body: str) -> bool:
+    """负条件是否是**正文里的一整句/整分句**（issue #278 的漏拒面，2026-10-18）。
+
+    判据（理论口径）：不适用条件必须是**可独立陈述的外部情境**——它对条件空间 C 的
+    排除效力来自「它描述的情境有别于 C」。若它等于正文的某个完整分句（或整段正文），
+    那它排除的就是正文自己的断言：形式上「有负条件」，实际零信息——属 T0 ③
+    「静默错误」类（判据在位但不起作用，且从读数看不出）。
+
+    为什么是**整分句相等**而不是「出现在正文里」：短名词短语做负条件是合法形态
+    （「依赖写 caret」本身就是正文里的短语，用作「采用 caret 语义时」这一情境），
+    按「出现在正文里」判会把这类正确写法误杀（实测 test_issue278_neg_window W2）。
+    抄正文的缺陷形态是**整句照搬**（分句边界内一字不差），故只认分句级相等。
+
+    为什么不用词面覆盖率：覆盖率是词袋口径，**分不开**「抄整句」与「与正文共享领域词
+    的邻近情境」（#278 实测两者 coverage 都可能很高）。分句级相等是**语序+边界**判据，
+    正好区分这两者。
+    """
+    def _norm(x) -> str:
+        s = "".join(str(i) for i in (x or []))
+        s = s.lower()
+        return "".join(ch for ch in s if ch.isalnum())
+
+    n = _norm(neg_terms)
+    if not n:
+        return False
+    b = _norm(body)
+    if not b:
+        return False
+    if n == b:                     # 整段正文当负条件
+        return True
+    # 分句边界：中英文标点 + 换行（归一后标点被去掉，故先切再归一）
+    for clause in re.split("[，。；：、！？" + "\n\r" + ",.;:!?]+", str(body or "")):
+        if clause and _norm(clause) == n:
+            return True
+    return False
+
+
 # 生效条件：给定 pos_terms、neg_terms、body，返回含 pos_recall、neg_separated、no_conflict、ok 的回放判定字典；pos_recall 只认「生效条件在正文上有覆盖率」，不含负条件一票否决。
 def replay_check(pos_terms, neg_terms, body: str) -> dict:
     """回放生产判定：正例召回 + 负例剔除 + 无自相矛盾。
@@ -555,15 +625,41 @@ def replay_check(pos_terms, neg_terms, body: str) -> dict:
 
     # 2. 负例：以不适用条件为查询，应触发条件级负路由；且负条件与正文低相关
     #    （负条件必须是「域外」的，若与正文强相关，等于让知识否定自己）
+    #
+    #    ★ issue #278（c）分层后的口径：**L1 只判「是否易混」**（允许与正文共享领域词）；
+    #    `coverage < 0.5` 移到 **L2（no_conflict）**，**只管「与生效条件/已有知识重复」，
+    #    不再管「与正文域外」**。
+    #
+    #    ★ **保留下面这段「修前」记录是为留下实测依据**（否则将来有人会重新引入两闸）：
+    #    修前：负条件要同时过两道闸，方向相反，夹出一条窄缝：
+    #      闸门 1 grounding_score(neg, body) >= 0.34   ⇒ 必须**复用**正文领域名词
+    #      闸门 2 _weighted_coverage(neg, body) < 0.5  ⇒ 又不能复用**太多**
+    #    故「完全域外」（如「在 Linux 或 macOS 上部署时」）**过不了闸门 1**：
+    #    grounding=0.0 < 0.34 会被 grounding_filter 丢掉，neg 被删光 ⇒ 记
+    #    neg_dropped_all 直接 REJECT（见下方负条件两态拦截）。
+    #    可行形态是「**复用正文领域名词 + 换场景短语**」，例如
+    #    「pnpm 以外的包管理器」「不用 pnpm 的工程」（实测过两闸）。
+    #    实测窗口非空但窄：15 条候选里 5 条过两闸。
+    #    ⚠ 改 0.34（DEFAULT_GROUNDING）或下面这个 0.5 都会**平移窗口**，
+    #      二者是一对，须一起看；守卫 test_issue278_neg_window.py 钉住该窗口。
     if neg_terms:
-        neg_separated = _neg_hit(tw_neg, neg_terms) \
-            and _weighted_coverage(tw_neg, body) < 0.5
+        # ★ #278 (c) 分层 —— **L1 只判「是否易混」**：负条件词是否与本条正文的领域词有交集。
+        #   **L1 不判「是否域外」**（那是 grounding 与 no_conflict 的事）；
+        #   **L1 也不判「是否重复」**（那是 L2 = no_conflict 的事）。
+        #   修前这里还挂了 `coverage < 阈值`，与 prompt 的「邻近易混」互斥（P∧Q 无解）
+        #   ⇒ 技术类知识被系统性拒（#278 的读数）。
+        # ★ 复述闸（#278 漏拒面，2026-10-18）：负条件若是正文的连续子串（或近逐字），
+        #   它排除的就是正文自己 ⇒ 零信息，不得算「已分离」。这一条与 L1「允许共享
+        #   领域词」不冲突：共享词不等于保留语序（见 _neg_echo 的判据说明）。
+        neg_separated = _neg_hit(tw_neg, neg_terms) and not _neg_echo(neg_terms, body)
     else:
         neg_separated = True
 
     # 3. 生效条件与不适用条件不得互相覆盖
-    no_conflict = (not pos_text) or (not neg_text) \
-        or _weighted_coverage(tw_pos, neg_text) < 0.5
+    #    阈值走单点 `_neg_max_coverage()`（#278 分层后它只管 L2「与生效条件/已有知识
+    #    重复」，不再管「与正文域外」——见上方 L1 说明与 test_issue278_neg_window W6b）。
+    no_conflict = ((not pos_text) or (not neg_text)
+                   or _weighted_coverage(tw_pos, neg_text) < _neg_max_coverage())
 
     ok = pos_recall and neg_separated and no_conflict
     return {"pos_recall": pos_recall, "neg_separated": neg_separated,
@@ -990,6 +1086,20 @@ def _relocate_layer(cg, nid, e, fm, content, target_layer):
 
 
 # 生效条件：给定 root，把 source_layer 中命中次数不小于 min_merge 或 importance 不小于 min_importance 且**六要素完整**（真源 nodefile.CCG_REQUIRED，经模块常量 CCG_REQUIRED 转发）的节点提升到 target_layer，返回统计 rep；require_conditions 为真时六要素不全者计入 skipped_incomplete 不提升。
+def _knowledge_qualification(fm):
+    """知识层四项资格链：反思、独立验证、AI 自用反馈、人类确认缺一不可。"""
+    if not isinstance(fm, dict):
+        return False, "missing_frontmatter"
+    checks = {
+        "reflection": fm.get("reflection_verified") is True or bool(fm.get("reflection_id")),
+        "independent_verification": fm.get("independent_verified") is True,
+        "ai_use_feedback": fm.get("ai_use_feedback") is True,
+        "human_confirmation": fm.get("human_confirmed") is True,
+    }
+    missing = [name for name, ok in checks.items() if not ok]
+    return not missing, ",".join(missing)
+
+
 def promote_memories(root, source_layer="contextual", target_layer="knowledge",
                      min_merge=2, min_importance=0.6, require_conditions=True,
                      limit=None, apply=False, actor="maintain") -> dict:
@@ -1023,6 +1133,12 @@ def promote_memories(root, source_layer="contextual", target_layer="knowledge",
                    int(fm.get("recall_count") or 0))
         imp = float(fm.get("importance") or e.get("importance") or 0.0)
         complete = all(_has_ccg_line(content, f) for f in CCG_REQUIRED)
+        qualified, missing_qualification = _knowledge_qualification(fm)
+        if target_layer == "knowledge" and not qualified:
+            rep["skipped_unqualified"] = rep.get("skipped_unqualified", 0) + 1
+            if len(rep["samples"]) < 8:
+                rep["samples"].append({"id": nid, "qualification_missing": missing_qualification})
+            continue
         if require_conditions and not complete:
             rep["skipped_incomplete"] += 1  # 六要素不全 → 不可判定，不升格
             continue
@@ -1423,6 +1539,22 @@ def _concept_payload(members, common_pos, neg_union):
 
 
 # 生效条件：给定 cg_or_root，从 source_layer 聚类归纳为 target_layer 概念节点，apply=True 才写盘并返回统计 rep。
+# 生效条件：e 为索引条目（可为 None）；source_layer 为空或与 e.layer 相等；且 e **不在保护面**
+# （protect.is_protected_entry：层保护 / 显式位 / 按分且来源∈{None,"hint"}）；且 e 的 tags 未命中
+# INDUCE_SKIP_TAGS —— 三条全真才返回 True（= 可进归纳候选池）。
+def pool_eligible(e, source_layer=""):
+    """归纳候选池的**过滤谓词单点**（issue #432）。
+
+    修前这段判据**内联**在 `induce_memories` 的列表推导里，且只认 `e.get("protected")` 位
+    （**窄**：漏层保护与按分保护）⇒ self/anchor 层节点入池被改写四字段、零快照零审计。
+    抽成谓词是为了**可被腿直接调用**（产出侧有多道闸——簇阈值/截断/skip-tags——谓词只有一道；
+    只从产出侧看池，变异无法闭合）。
+    """
+    e = e or {}
+    return (not source_layer or e.get("layer") == source_layer) \
+        and not protect.is_protected_entry(e)[0] \
+        and not (set(INDUCE_SKIP_TAGS) & set(e.get("tags") or []))
+
 def induce_memories(cg_or_root, source_layer="contextual", target_layer="knowledge",
                     min_cluster=INDUCE_MIN_CLUSTER, min_jaccard=INDUCE_MIN_JACCARD,
                     max_nodes=INDUCE_MAX_NODES, require_conditions=True,
@@ -1432,6 +1564,8 @@ def induce_memories(cg_or_root, source_layer="contextual", target_layer="knowled
     流程：读取源层 → bigram 相似度贪心聚类 → 提炼共同条件 → 生成概念节点
     （apply=True）→ 写 `generalizes` / `instance_of` 对称 inferred 边 → 写留痕。
 
+    issue #164：概念节点密级 = 成员最高档；任一成员密级判不了则 fail-closed
+    不生成（只留 `_maintain.jsonl` 的 sensitivity_not_judgeable 留痕）。
     apply=False（默认）只出候选报表（可预演）；apply=True 才写盘（可留痕、可回溯）。
     幂等：概念 id 由成员清单派生，同成员重复归纳不新增节点。
     """
@@ -1448,28 +1582,36 @@ def induce_memories(cg_or_root, source_layer="contextual", target_layer="knowled
         require_conditions = True
 
     nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}
-    pool = [nid for nid, e in list(nodes.items())
-            if (not source_layer or (e or {}).get("layer") == source_layer)
-            and not (e or {}).get("protected")
-            and not (set(INDUCE_SKIP_TAGS) & set((e or {}).get("tags") or []))]
+    pool = [nid for nid, e in list(nodes.items()) if pool_eligible(e, source_layer)]
     pool.sort()
     truncated = len(pool) > int(max_nodes)
     pool = pool[:int(max_nodes)]
 
+    skipped_sensitivity = 0
     cache = {}
     for nid in pool:
         got = subgraph._node_terms_and_grams(cg, nid)
+        if got and got.get("unjudgeable"):
+            skipped_sensitivity += 1
+            if apply:
+                append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                    "t": time.time(), "action": "induce", "batch": None,
+                    "members": [nid], "reason": "sensitivity_not_judgeable",
+                    "actor": actor})
+            continue
         if got and got["grams"]:
             cache[nid] = got
     keys = sorted(cache.keys())
 
     rep = {"ok": True, "action": "induce", "op": "consolidate",
            "source_layer": source_layer, "target_layer": target_layer,
+           "skipped_unqualified": 0,
            "dry_run": not apply, "nodes_scanned": len(pool), "indexed": len(keys),
            "truncated": truncated, "min_cluster": int(min_cluster),
            "min_jaccard": float(min_jaccard),
            "require_conditions": bool(require_conditions),
            "skipped_small": 0, "skipped_no_condition": 0, "skipped_existing": 0,
+           "skipped_sensitivity": skipped_sensitivity,
            "clusters": 0, "written": 0, "concepts": [], "samples": [],
            "log": MAINTAIN_LOG}
 
@@ -1494,6 +1636,7 @@ def induce_memories(cg_or_root, source_layer="contextual", target_layer="knowled
         proposals.append({
             "members": members, "concept_id": _concept_id(members),
             "common_conditions": common_pos, "non_applicable": neg_union,
+            "sensitivity": subgraph.derive_sensitivity(cg, members),
             "reason": ("%d 条记忆内容相近且共享条件「%s」→ 归纳为概念"
                        % (len(members), "、".join(common_pos) or "无")),
         })
@@ -1516,22 +1659,46 @@ def induce_memories(cg_or_root, source_layer="contextual", target_layer="knowled
         if cid in nodes:
             rep["skipped_existing"] += 1
             continue
+        sens = p.get("sensitivity")
+        if sens is None:
+            rep["skipped_sensitivity"] += 1
+            append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                "t": time.time(), "action": "induce", "batch": batch,
+                "concept": cid, "members": list(p["members"]),
+                "common_conditions": p["common_conditions"],
+                "reason": "sensitivity_not_judgeable", "actor": actor})
+            continue
         content = _concept_payload(p["members"], p["common_conditions"],
                                    p["non_applicable"])
         _consolidated_at = time.time()   # 概念形成时刻 = 巩固时刻（单一取值，禁两处取时）
-        cg.add(cid, content, layer=target_layer, tags=list(CONCEPT_TAGS),
+        cg.add(cid, content, layer=("contextual" if target_layer == "knowledge" else target_layer), tags=list(CONCEPT_TAGS),
                importance=CONCEPT_IMPORTANCE, verification_basis="other",
+               sensitivity=sens,
                induced_from=list(p["members"]), induced_at=_consolidated_at,
                consolidated_at=_consolidated_at,
                induction={"method": "bigram_jaccard", "min_jaccard": float(min_jaccard),
                           "common_conditions": p["common_conditions"], "batch": batch,
                           "actor": actor, "evidence": "inferred"},
                actor=actor)
-        _link_concept(cg, cid, p["members"], p["reason"], actor, batch)
-        append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
-            "t": time.time(), "action": "induce", "batch": batch, "concept": cid,
-            "members": list(p["members"]), "common_conditions": p["common_conditions"],
-            "source_layer": source_layer, "target_layer": target_layer, "actor": actor})
+        from . import security as _sec
+        try:
+            _high = _sec._rank(str(sens)) > _sec._rank(_sec.DEFAULT_SENSITIVITY)
+        except Exception:
+            _high = False
+        _link_reason = ("%d 条记忆内容相近 → 归纳为概念（条件词按密级留白）"
+                        % len(p["members"])) if _high else p["reason"]
+        _link_concept(cg, cid, p["members"], _link_reason, actor, batch)
+        if _high:
+            append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                "t": time.time(), "action": "induce", "batch": batch, "concept": cid,
+                "members": list(p["members"]), "common_conditions": [],
+                "condition_terms_withheld": True,
+                "source_layer": source_layer, "target_layer": target_layer, "actor": actor})
+        else:
+            append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                "t": time.time(), "action": "induce", "batch": batch, "concept": cid,
+                "members": list(p["members"]), "common_conditions": p["common_conditions"],
+                "source_layer": source_layer, "target_layer": target_layer, "actor": actor})
         rep["concepts"].append(cid)
         rep["written"] += 1
     if rep["written"]:

@@ -427,6 +427,17 @@ def g_d():
         r = cg.review_decide(r1.get("pid") or "", "accept", reason="守卫")
         ok(r.get("ok") is True and cg.get("d_1") is None,
            "D accept **执行**软删（trash + 删除清单，既有 forget 原语）")
+        restored = cg.restore("d_1", force=True)
+        ok(restored.get("ok") is True and cg.get("d_1") is not None,
+           "D restore 恢复已删除节点后重新在位", restored)
+        r_again = cg.forget_gated("d_1", reason="恢复后再次删除")
+        ok(r_again.get("ok") is True and r_again.get("pid") != r1.get("pid"),
+           "D 恢复后再次 forget 使用新 generation，不复用旧 PID",
+           {"first": r1.get("pid"), "again": r_again.get("pid"),
+            "dedup": r_again.get("dedup")})
+        r_again_accept = cg.review_decide(r_again.get("pid") or "", "accept", reason="守卫")
+        ok(r_again_accept.get("ok") is True and cg.get("d_1") is None,
+           "D 新代际删除单可独立 accept 执行", r_again_accept)
         # 资格闸先于档位（纯加严）：受保护节点在资格闸就被拦，出单都轮不到
         try:
             cg.forget_gated("d_prot", reason="受保护")
@@ -490,7 +501,8 @@ def g_e():
         ok(k1 == autonomy_modes.mutation_dedup_key("C", "e_1", "X")
            and k1 != autonomy_modes.mutation_dedup_key("C", "e_2", "X")
            and k1 != autonomy_modes.mutation_dedup_key("B", "e_1", "X")
-           and k1 != autonomy_modes.mutation_dedup_key("C", "e_1", "Y"),
+           and k1 != autonomy_modes.mutation_dedup_key("C", "e_1", "Y")
+         and k1 != autonomy_modes.mutation_dedup_key("C", "e_1", "X", generation=1),
            "E 幂等键：同三元恒同、动作/目标/后像任一不同即不同")
         p1 = autonomy_modes.propose_mutation(
             cg, "C", "e_1", after="X", reason="幂等探针", info=True)
@@ -597,7 +609,13 @@ def g_g():
         except OSError:
             continue
         if lit in src or ("'%s'" % _ENV_MODE) in src:
-            hits.append(os.path.relpath(p, _repo_root()).replace("\\", "/"))
+            rel = os.path.relpath(p, _repo_root()).replace("\\", "/")
+            # 判据面 = **生产代码**：测试夹具必须能把该 env 设成各档位才能覆盖档位闸
+            # （`{"MDCG_AUTONOMY…": "confirm"}` 这类），那不是在读档位。排除件不削弱
+            # 「唯一入口」判据：生产侧仍只允许 autonomy_modes.py 命中。
+            if os.path.basename(rel).startswith("test_"):
+                continue
+            hits.append(rel)
     ok(hits == ["md_cg/autonomy_modes.py"],
        "G 全仓 .py 里带引号的档位 env 字面量只出现在唯一入口模块", hits)
     # 库层不接线（accept 执行桥「直越确认判定」的机制前提）
@@ -1578,7 +1596,7 @@ _SRC_MUTATIONS = (
     # 同内容不同目标的 C 单撞键后，第二张的裁决落到已关闭的 pid 上。
     ("幂等键丢掉目标（内容签名回归）", "mod", autonomy_modes,
      "mutation_dedup_key",
-     '    text = "%s\\x1f%s\\x1f%s" % (act, tgt, after if after is not None else "")',
+     '    text = "%s\\x1f%s\\x1f%s\\x1f%s" % (act, tgt, after if after is not None else "", generation)',
      '    text = "%s" % (after if after is not None else "")', 4),
     # ⑨ 类型字段不落 rec——变更单退化成提案（accept 会把它当新写入落盘）。
     # 红 22（实测 2026-10-03 补强批次 v1.2 校准 20→22）：20（批次③）＝B 组队列

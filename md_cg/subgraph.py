@@ -23,9 +23,12 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
+import sys
 import time
+from collections import deque
 
 from .fsutil import append_jsonl
 
@@ -58,22 +61,23 @@ def declared(fm):
         raw_nodes, raw_edges = list(sg.get("nodes") or []), list(sg.get("edges") or [])
     else:
         return {"nodes": [], "edges": []}
-    nodes = []
+    nodes, seen = [], set()
     for n in raw_nodes:
         nid = n.get("id") if isinstance(n, dict) else n
         if nid is None:
             continue
         nid = str(nid).strip()
-        if nid and nid not in nodes:
+        if nid and nid not in seen:
+            seen.add(nid)
             nodes.append(nid)
     return {"nodes": nodes, "edges": [e for e in raw_edges if isinstance(e, dict)]}
 
 
 # 生效条件：当 getattr(cg,"index",None) 的 nodes 字典中存在 nid（entry 非 None）且 "subgraph" in entry 时，返回 {'id': nid, 'subgraph': entry.get("subgraph"), 'edges': entry.get("edges") or []}（subgraph 值为 None 也照样返回）；否则改走 cg.get(nid)，返回 (node or {}).get("frontmatter") or {}，节点不存在或 frontmatter 为假值时得空 dict；
 def _fm(cg, nid):
-    """取节点 frontmatter：优先索引快照（免 IO），快照缺字段时回退读文件。"""
+    """受身份约束时读取当前节点的层级信息；无约束时可使用索引快照。"""
     entry = ((getattr(cg, "index", None) or {}).get("nodes") or {}).get(nid)
-    if entry is not None and "subgraph" in entry:
+    if entry is not None and "subgraph" in entry and not _has_visibility_guard(cg):
         return {"id": nid, "subgraph": entry.get("subgraph"),
                 "edges": entry.get("edges") or []}
     node = cg.get(nid)
@@ -105,42 +109,162 @@ def normalize_edge(tgt, rel, confidence=1.0, verified=0):
             "confidence": confidence, "verified": verified}
 
 
-# 生效条件：cg 的 `_subgraph_children` 不为 None 时原样返回该缓存字典，否则遍历 cg.index["nodes"] 的键，用 declared(fm)["nodes"] 收子节点、并按边 rel 为 part_of/hierarchical（target 记为父、当前 pid 记为子）或 parent_of/contains（当前 pid 记为父、target 记为子，target 为 None 则该边跳过）补全 parent_id→[child_id] 索引，回写 cg._subgraph_children 后返回 idx；
-def children_index(cg):
-    """全局正查：parent_id → [child_id...]（声明式 ∪ 边式，一次 O(N) 后缓存）。"""
-    idx = getattr(cg, "_subgraph_children", None)
-    if idx is not None:
-        return idx
-    idx = {}
-    for pid in list(((getattr(cg, "index", None) or {}).get("nodes") or {}).keys()):
-        fm = _fm(cg, pid)
-        for ch in declared(fm)["nodes"]:
-            idx.setdefault(pid, [])
-            if ch not in idx[pid]:
-                idx[pid].append(ch)
-        for e in (fm.get("edges") or []):
-            if not isinstance(e, dict):
-                continue
-            # 兼容历史语料：早期迁移器把关系类型写在 `type` 键（`migrate.py:43`、
-            # `migrate_aeis.py:99`），写侧已按 `normalize_edge` 修正，读侧一并容错。
-            rel = str(e.get("relation_type") or e.get("relation") or e.get("type")
-                      or "").strip().lower()
-            tgt = e.get("target") or e.get("target_id")
-            if tgt is None:
-                continue
-            tgt = str(tgt).strip()
-            if rel in ("part_of", "hierarchical"):      # 本节点是子，target 是父
-                idx.setdefault(tgt, [])
-                if pid not in idx[tgt]:
-                    idx[tgt].append(pid)
-            elif rel in ("parent_of", "contains"):      # 本节点是父，target 是子
-                idx.setdefault(pid, [])
-                if tgt not in idx[pid]:
-                    idx[pid].append(tgt)
+# 生效条件：pid 为当前节点 id、fm 为 frontmatter；声明子节点与登记层级关系统一产出 (child,parent)，兼容 relation/type/target_id 别名，未知关系/非 dict 边不产出。
+def _hierarchy_pairs(pid, fm):
+    """Single hierarchy direction/alias source for both indexes and validation."""
+    for child in declared(fm)["nodes"]:
+        yield child, pid
+    edges = fm.get("edges") or []
+    if not isinstance(edges, (list, tuple)):
+        return
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        rel = str(edge.get("relation_type") or edge.get("relation") or edge.get("type")
+                  or "").strip().lower()
+        target = edge.get("target") or edge.get("target_id")
+        if target is None:
+            continue
+        target = str(target).strip()
+        if rel in ("part_of", "hierarchical"):
+            yield pid, target
+        elif rel in ("parent_of", "contains"):
+            yield target, pid
+
+
+# 生效条件：已有 _subgraph_children 缓存则原样返回；否则遍历索引节点快照，按 _hierarchy_pairs 去重 (child,parent)，构建 parent→[child] 并缓存。
+# 生效条件：cg 的 `_cache_generation` 可调用时取其代际，与上次记录的 `_subgraph_generation` 不同即调用 invalidate_cache(cg) 并更新记录（issue #343：派生面随真源换代——真源变了，派生索引必须失效，否则 cache 那一维会给出旧答案）。
+def _ensure_cache_generation(cg):
+    """Both directions belong to the same current node snapshot."""
+    generation = getattr(cg, "_cache_generation", None)
+    if not callable(generation):
+        return
+    generation = generation()
+    if getattr(cg, "_subgraph_generation", None) != generation:
+        invalidate_cache(cg)
+        cg._subgraph_generation = generation
+
+
+def _has_visibility_guard(cg):
+    return callable(getattr(cg, "_readable", None))
+
+
+def _entry_visible(cg, entry):
+    from . import security as _sec
+    return _sec.visible_to(cg, entry)
+
+
+def _endpoint_visible(cg, nodes_map, nid):
+    from . import security as _sec
+    return _sec.current_node_visible(cg, nid, nodes_map)
+
+
+def _is_private_domain_tags(tags):
+    return "域:私密" in (tags or ())
+
+
+def _node_has_private_domain(cg, nid, entry=None, fm=None):
+    """检查节点是否含 域:私密 标签（索引与盘面 frontmatter 并集，防索引陈旧漏标）。"""
+    e = entry if isinstance(entry, dict) else (
+        ((getattr(cg, "index", None) or {}).get("nodes") or {}).get(nid)
+    )
+    if isinstance(e, dict) and _is_private_domain_tags(e.get("tags")):
+        return True
+    if isinstance(fm, dict):
+        return _is_private_domain_tags(fm.get("tags"))
     try:
-        cg._subgraph_children = idx
+        node = cg.get(nid)
     except Exception:
-        pass
+        node = None
+    return bool(isinstance(node, dict) and _is_private_domain_tags(
+        (node.get("frontmatter") or {}).get("tags")
+    ))
+
+
+def _safe_nonneg_int(val, name, default=None):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"{name} 不接受 bool：{val!r}")
+    return max(0, int(val))
+
+
+def _safe_finite_float(val, name):
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} 必须是有限数值：{val!r}")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} 必须是有限数值：{val!r}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} 必须是有限数值（非 inf/nan）：{val!r}")
+    return fv
+
+
+def _higher_sensitivity(s1, s2):
+    """返回两密级中更严格者；任一为 None 则 fail-closed 返回 None。"""
+    if s1 is None or s2 is None:
+        return None
+    from . import security as _sec
+    return s1 if _sec._rank(s1) >= _sec._rank(s2) else s2
+
+
+def _indexed_hierarchy_candidates(cg):
+    """缓存索引边及其声明者。调用方按当前主体和节点正文复核后才可使用。"""
+    _ensure_cache_generation(cg)
+    cached = getattr(cg, "_subgraph_candidates", None)
+    if cached is not None:
+        return cached
+    entries = list(cg.index["nodes"].items())
+    if any("subgraph" not in entry or "edges" not in entry for _, entry in entries):
+        return None  # 老快照缺层级字段，沿用逐节点读取。
+    candidates = {}
+    for source, entry in entries:
+        for child, parent in _hierarchy_pairs(source, entry):
+            candidates.setdefault(parent, []).append((child, source))
+    cg._subgraph_candidates = candidates
+    return candidates
+
+
+def _verified_children(parent, candidates, current):
+    seen = set()
+    for child, source in candidates.get(parent, ()):
+        pairs = current(source)
+        if child in seen or pairs is None or (child, parent) not in pairs:
+            continue
+        if current(child) is not None:
+            seen.add(child)
+            yield child
+
+
+def children_index(cg):
+    """全局正查；声明和边共用单一方向规则，保留首次出现顺序。"""
+    _ensure_cache_generation(cg)          # #343 换代守卫
+    has_vis = _has_visibility_guard(cg)
+    # 带主体的安全实例可在同一对象上通过 scoped_scope/principal 切换身份，
+    # 不得读写无主体维度的共享 _subgraph_children 缓存，防止高权视图泄漏给低权主体。
+    if not has_vis:
+        idx = getattr(cg, "_subgraph_children", None)
+        if idx is not None:
+            return idx
+    idx, pairs = {}, set()
+    nodes_map = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    for pid, entry in list(nodes_map.items()):
+        if has_vis and not _entry_visible(cg, entry):
+            continue
+        for child, parent in _hierarchy_pairs(pid, _fm(cg, pid)):
+            if has_vis and (not _endpoint_visible(cg, nodes_map, child)
+                            or not _endpoint_visible(cg, nodes_map, parent)):
+                continue
+            if (child, parent) in pairs:
+                continue
+            pairs.add((child, parent))
+            idx.setdefault(parent, []).append(child)
+    if not has_vis:
+        try:
+            cg._subgraph_children = idx
+        except Exception:
+            pass
     return idx
 
 
@@ -150,49 +274,40 @@ def children(cg, nid):
     return list(children_index(cg).get(nid) or [])
 
 
-# 生效条件：cg 的 `_subgraph_parents` 不为 None 时原样返回该缓存字典，否则遍历 cg.index["nodes"] 的键，用 declared(fm)["nodes"] 把 pid 记为每个子节点的父、并按边 rel 为 part_of/hierarchical（target 记为 pid 的父）或 parent_of/contains（pid 记为 target 的父，target 为 None 则该边跳过）补全 child_id→[parent_id] 索引，回写 cg._subgraph_parents 后返回 idx；
+# 生效条件：已有 _subgraph_parents 缓存则原样返回；否则遍历索引节点快照，按 _hierarchy_pairs 去重 (child,parent)，构建 child→[parent] 并缓存。
 def parents_index(cg):
-    """全局反查：child_id → [parent_id...]（供 children/validate 复用，一次 O(N)）。"""
-    idx = getattr(cg, "_subgraph_parents", None)
-    if idx is not None:
-        return idx
-    idx = {}
-    for pid in list(((getattr(cg, "index", None) or {}).get("nodes") or {}).keys()):
-        for ch in declared(_fm(cg, pid))["nodes"]:
-            idx.setdefault(ch, [])
-            if pid not in idx[ch]:
-                idx[ch].append(pid)
-        for e in (_fm(cg, pid).get("edges") or []):
-            if not isinstance(e, dict):
+    """全局反查；与 children_index 共用规范化后的同一边集合。"""
+    _ensure_cache_generation(cg)          # #343 换代守卫
+    has_vis = _has_visibility_guard(cg)
+    if not has_vis:
+        idx = getattr(cg, "_subgraph_parents", None)
+        if idx is not None:
+            return idx
+    idx, pairs = {}, set()
+    nodes_map = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    for pid, entry in list(nodes_map.items()):
+        if has_vis and not _entry_visible(cg, entry):
+            continue
+        for child, parent in _hierarchy_pairs(pid, _fm(cg, pid)):
+            if has_vis and (not _endpoint_visible(cg, nodes_map, child)
+                            or not _endpoint_visible(cg, nodes_map, parent)):
                 continue
-            rel = str(e.get("relation_type") or e.get("relation") or e.get("type")
-                      or "").strip().lower()
-            tgt = e.get("target") or e.get("target_id")
-            if tgt is None:
+            if (child, parent) in pairs:
                 continue
-            tgt = str(tgt).strip()
-            # 与 children_index 逐字对称，只是方向取反：
-            #   part_of / hierarchical → 本节点是子，故 target 是本节点的父
-            #   parent_of / contains   → 本节点是父，故本节点是 target 的父
-            if rel in ("part_of", "hierarchical"):
-                idx.setdefault(pid, [])
-                if tgt not in idx[pid]:
-                    idx[pid].append(tgt)
-            elif rel in ("parent_of", "contains"):
-                idx.setdefault(tgt, [])
-                if pid not in idx[tgt]:
-                    idx[tgt].append(pid)
-    try:
-        cg._subgraph_parents = idx
-    except Exception:
-        pass
+            pairs.add((child, parent))
+            idx.setdefault(child, []).append(parent)
+    if not has_vis:
+        try:
+            cg._subgraph_parents = idx
+        except Exception:
+            pass
     return idx
 
 
 # 生效条件：无条件执行——把 cg 的 _subgraph_parents 与 _subgraph_children 依次 setattr 为 None（setattr 抛异常被 except 吞掉后继续下一个），无返回值，与 cg 是否已建有缓存无关；
 def invalidate_cache(cg):
     """写入/删除节点后调用，丢弃父子正查/反查缓存。"""
-    for attr in ("_subgraph_parents", "_subgraph_children"):
+    for attr in ("_subgraph_parents", "_subgraph_children", "_subgraph_candidates"):
         try:
             setattr(cg, attr, None)
         except Exception:
@@ -206,33 +321,79 @@ def parent_of(cg, nid):
     return ps[0] if ps else None
 
 
-# 生效条件：max_depth 非 None 时先 max(0, min(int(max_depth), MAX_DEPTH_HARD)) 收敛；以 nid 为根迭代 DFS，已入 seen 的节点跳过，len(seen) >= max_nodes（max_nodes 传 0 时首次循环即成立）置 truncated=True 并 break，depth >= max_depth 且 children 非空时置 truncated=True 并 continue，否则对 children(cg,cur) 逆序、对未出现过的 (ch,cur) 追加 part_of 边并压栈；返回 {'root','nodes','paths','edges','n_nodes','n_edges','truncated'}；
+# 生效条件：max_depth 非 None 时先 max(0, min(int(max_depth), MAX_DEPTH_HARD)) 收敛；max_nodes 非 None 时 int() 收敛（nan/inf 抛 ValueError/OverflowError，不得解除上界）；以 nid 为根迭代 BFS（deque.popleft），已入 seen 的节点跳过，len(seen) >= max_nodes（max_nodes 传 0 时首次循环即成立）置 truncated=True 并 break，depth >= max_depth 且邻接非空时置 truncated=True 并 continue，否则按 children_index 顺序把未出现过的 (ch,cur) 追加 part_of 边并入队；返回前只保留两端均已 admit 的边；返回 {'root','nodes','paths','edges','n_nodes','n_edges','truncated'}；
 def expand(cg, nid, max_depth=None, max_nodes=MAX_NODES_DEFAULT):
-    """递归展开子树（迭代 DFS，防递归深度爆栈）。
+    """按最短层级展开子树（迭代 BFS，防递归深度爆栈）。
 
     返回 `{"root","nodes","paths","edges","n_nodes","n_edges","truncated"}`；
     `paths` 为 `节点 id → "根/子/孙"` 层级路径（flatten 后仍可定位来源）。
     边为 `part_of(child→parent)`，与 AEIS flatten 的方向一致。
+
+    v0.9.0 起改为 BFS：① 共享子节点按最短层级登记路径；② 节点预算耗尽时不预拷贝宽邻接表；
+    ③ 返回前只保留两端均已 admit 的边（边闭合，不把未 admit 的子节点留在边里）。
     """
     if max_depth is not None:
+        if isinstance(max_depth, bool):
+            raise ValueError(f"max_depth 不接受 bool：{max_depth!r}")
         max_depth = max(0, min(int(max_depth), MAX_DEPTH_HARD))
+    if max_nodes is None:
+        max_nodes = sys.maxsize
+    else:
+        if isinstance(max_nodes, bool):
+            raise ValueError(f"max_nodes 不接受 bool：{max_nodes!r}")
+        max_nodes = max(0, int(max_nodes))   # v0.9.0：nan/inf 预算必须结构化拒绝（int() 抛 ValueError/OverflowError），不得解除上界
+    candidates = None
+    if max_nodes > 0 and _has_visibility_guard(cg):
+        reload_index = getattr(cg, "_maybe_reload_index", None)
+        if callable(reload_index):
+            reload_index()
+        current_pairs = {}
+
+        def current(node_id):
+            if node_id not in current_pairs:
+                nodes = cg.index["nodes"]
+                entry = nodes.get(node_id)
+                fm = None
+                if isinstance(entry, dict) and _entry_visible(cg, entry):
+                    try:
+                        node = cg.get(node_id, probe=False) if callable(reload_index) else cg.get(node_id)
+                    except (OSError, TypeError, ValueError):
+                        node = None
+                    if isinstance(node, dict) and isinstance(node.get("frontmatter"), dict):
+                        head = node["frontmatter"]
+                        if head and _entry_visible(cg, {**head, "path": node.get("path") or entry.get("path")}):
+                            fm = head
+                current_pairs[node_id] = None if fm is None else set(_hierarchy_pairs(node_id, fm))
+            return current_pairs[node_id]
+
+        if current(nid) is None:
+            return {"root": nid, "nodes": [], "paths": {}, "edges": [],
+                    "n_nodes": 0, "n_edges": 0, "truncated": False}
+        if callable(reload_index):
+            candidates = _indexed_hierarchy_candidates(cg)
+    cmap = None
     seen, edges, truncated = {}, [], False
     seen_edges = set()
-    stack = [(nid, 0, nid)]
-    while stack:
-        cur, depth, path = stack.pop()
+    queue = deque([(nid, 0, nid)])
+    while queue:
+        cur, depth, path = queue.popleft()
         if cur in seen:
             continue
         if len(seen) >= max_nodes:
             truncated = True
             break
         seen[cur] = path
+        if candidates is not None:
+            adjacency = _verified_children(cur, candidates, current)
+        else:
+            if cmap is None:
+                cmap = children_index(cg)
+            adjacency = iter(cmap.get(cur) or ())
         if max_depth is not None and depth >= max_depth:
-            if children(cg, cur):
+            if next(adjacency, None) is not None:
                 truncated = True
             continue
-        kids = children(cg, cur)
-        for ch in reversed(kids):
+        for ch in adjacency:
             key = (ch, cur)
             if key not in seen_edges:
                 seen_edges.add(key)
@@ -240,7 +401,13 @@ def expand(cg, nid, max_depth=None, max_nodes=MAX_NODES_DEFAULT):
                               "relation_type": "part_of",
                               "confidence": 1.0, "verified": 0})
             if ch not in seen:
-                stack.append((ch, depth + 1, f"{path}/{ch}"))
+                # 预算守卫必须在入队前：已 admit + 在飞 达上界即停，既不超预算，也不预扫整份宽邻接；
+                # 已登记的边在返回前按 admit 面过滤（下面那行），不会留下指向未 admit 节点的边。
+                if len(seen) + len(queue) >= max_nodes:
+                    truncated = True
+                    break
+                queue.append((ch, depth + 1, f"{path}/{ch}"))
+    edges = [e for e in edges if e["source"] in seen and e["target"] in seen]
     return {"root": nid, "nodes": list(seen.keys()), "paths": seen,
             "edges": edges, "n_nodes": len(seen), "n_edges": len(edges),
             "truncated": truncated}
@@ -270,52 +437,103 @@ def flatten(cg, nid, max_depth=None, max_nodes=MAX_NODES_DEFAULT):
 # 生效条件：known 取 cg.index 的 nodes 键集合，仅当 parents_index(cg).get(nid) or [] 为空（键缺失或空列表）的 nid 才视为树根，返回其排序后的 id 列表；
 def roots(cg):
     """无父节点（树根）的 id 列表。"""
-    known = set(((getattr(cg, "index", None) or {}).get("nodes") or {}).keys())
+    nodes_map = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    has_vis = _has_visibility_guard(cg)
+    known = {nid for nid in list(nodes_map)
+             if not has_vis or _endpoint_visible(cg, nodes_map, nid)}
     pmap = parents_index(cg)
     return sorted(nid for nid in known if not (pmap.get(nid) or []))
 
 
-# 生效条件：known 取 cg.index 的 nodes 键列表，max_scan 为真值时截断为 known[:int(max_scan)]；逐 pid 遍历 declared(_fm(cg,pid))["nodes"]：ch==pid 记 self_loop 并 continue（不再进入悬空/多父判断），ch 不在 known_set 记 dangling_child，随后 parent 中已有 ch 且 prev != pid 记 multi_parent、否则写 parent[ch]=pid；再沿 parent 指针上溯，遇本路径已访问节点记 cycle；_issue 仅在 len(issues) < limit*4 时追加（limit 为 0 时 0<0 不成立，不追加任何 issue）；返回 scanned、issues=len(issues)、items=issues[:limit]、truncated=len(issues)>limit；
+# 生效条件：parent 为 child→首父 映射；逐分量记忆化链尾，返回 node→None（无环）或 (cycle_tuple,entry_offset)，不递归、不重复上溯已解析尾链。
+def _cycle_entries(parent):
+    """O(V) functional-parent analysis; cycle report bytes are a separate cost."""
+    resolved = {}
+    for start in parent:
+        if start in resolved:
+            continue
+        path, positions, cur = [], {}, start
+        while cur is not None and cur not in positions and cur not in resolved:
+            positions[cur] = len(path)
+            path.append(cur)
+            cur = parent.get(cur)
+        if cur in positions:
+            cycle = tuple(path[positions[cur]:])
+            for offset, node in enumerate(cycle):
+                resolved[node] = (cycle, offset)
+        inherited = resolved.get(cur)
+        for node in reversed(path):
+            if node in resolved:
+                inherited = resolved[node]
+            else:
+                resolved[node] = inherited
+    return resolved
+
+
+# 生效条件：max_scan 只限源节点处理数，以全节点快照判断悬空端点；层级关系统一经 _hierarchy_pairs，报告自环/悬空/多父，再检查首父投影的环；保留旧声明图的报告顺序、路径和 limit*4 缓冲上限。
 def validate(cg, limit=50, max_scan=None):
-    """树一致性校验：自环 / 悬空子节点 / 多父 / 环。
+    """声明和边使用同一层级模型；有多父即报错，环沿首父投影诊断。"""
+    limit = _safe_nonneg_int(limit, "limit", 50)
+    nodes_map = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    has_vis = _has_visibility_guard(cg)
+    all_known = [nid for nid in list(nodes_map)
+                 if not has_vis or _endpoint_visible(cg, nodes_map, nid)]
+    may_report_missing = not has_vis or getattr(getattr(cg, "principal", None), "can_admin", False)
+    known = all_known
+    if max_scan is not None:
+        max_scan_i = _safe_nonneg_int(max_scan, "max_scan")
+        if max_scan != 0:
+            known = known[:max_scan_i]
+    known_set = set(all_known)
+    parent, issues, seen_pairs = {}, [], set()
+    unresolved = set()
 
-    对齐 AEIS：父边唯一、拓扑无矛盾、树形不一致 → 该层判定退回 DEFER
-    （`子部件提取_理论稿_v0.4.md:105-107`）。
-    """
-    known = list(((getattr(cg, "index", None) or {}).get("nodes") or {}).keys())
-    if max_scan:
-        known = known[:int(max_scan)]
-    known_set = set(known)
-    parent, issues = {}, []
-
-# 生效条件：仅当 len(issues) < limit*4 时把 kw 追加进 issues（限流防报告膨胀）；无返回值，只改外层 issues；
+    # 生效条件：仅缓冲前 limit*4 条问题，保持旧报告计数与截断口径。
     def _issue(**kw):
         if len(issues) < limit * 4:
             issues.append(kw)
 
     for pid in known:
-        for ch in declared(_fm(cg, pid))["nodes"]:
-            if ch == pid:
-                _issue(id=pid, issue="self_loop", child=ch)
+        fm = _fm(cg, pid)
+        if fm.get("edges") is not None and not isinstance(fm["edges"], (list, tuple)):
+            _issue(id=pid, issue="invalid_edges")
+        for child, par in _hierarchy_pairs(pid, fm):
+            if (child, par) in seen_pairs:
                 continue
-            if ch not in known_set:
-                _issue(id=pid, issue="dangling_child", child=ch)
-            prev = parent.get(ch)
-            if prev is not None and prev != pid:
-                _issue(id=ch, issue="multi_parent", parents=sorted({prev, pid}))
+            seen_pairs.add((child, par))
+            if has_vis and (child not in known_set or par not in known_set):
+                endpoint = child if child not in known_set else par
+                if may_report_missing and endpoint not in nodes_map:
+                    if child == endpoint:
+                        _issue(id=pid, issue="dangling_child", child=child)
+                    else:
+                        _issue(id=pid, issue="dangling_parent", parent=par)
+                elif pid not in unresolved:
+                    _issue(id=pid, issue="unresolved_endpoint")
+                    unresolved.add(pid)
+                continue
+            if child == par:
+                _issue(id=par, issue="self_loop", child=child)
+                continue
+            if child not in known_set:
+                _issue(id=par, issue="dangling_child", child=child)
+            if par not in known_set:
+                _issue(id=child, issue="dangling_parent", parent=par)
+            prev = parent.get(child)
+            if prev is not None and prev != par:
+                _issue(id=child, issue="multi_parent", parents=sorted({prev, par}))
             else:
-                parent[ch] = pid
-
-    # 环检测：沿 parent 指针上溯，遇本路径已访问节点即成环
-    for nid in known:
-        path, cur = [], nid
-        while cur is not None:
-            if cur in path:
-                _issue(id=cur, issue="cycle", path=path[path.index(cur):] + [cur])
+                parent[child] = par
+    if len(issues) < limit * 4:
+        resolved = _cycle_entries(parent)
+        for nid in known:
+            if len(issues) >= limit * 4:
                 break
-            path.append(cur)
-            cur = parent.get(cur)
-
+            info = resolved.get(nid)
+            if info is not None:
+                cycle, offset = info
+                rotation = cycle[offset:] + cycle[:offset]
+                _issue(id=rotation[0], issue="cycle", path=list(rotation) + [rotation[0]])
     return {"scanned": len(known), "issues": len(issues),
             "items": issues[:limit], "truncated": len(issues) > limit}
 
@@ -333,19 +551,85 @@ def validate(cg, limit=50, max_scan=None):
 #   · 边携带 reason + 判定分量，供后续重构/审计追溯；
 #   · 条件**相同**的相似对**不是**分离候选（那是重复，该走 MERGE）。
 
-# 生效条件：cg.get(nid) 为假值（None/{}）时返回 None；否则取 fm=node.get("frontmatter") or {}、content=node.get("content") or ""，返回 {'grams': bigrams(forgetting.payload(content)), 'pos','neg': consistency.condition_terms(fm, content) 的结果, 'layer': fm.get("layer")}——grams 为空也照常返回该字典，不返回 None；
+# issue #164：派生节点（概念归纳 / 情景重构）必须带密级，密级 = 来源锚点最高档；
+# 判不了（缺 / 非法）fail-closed 不生成。加密档（crypto.ENCRYPTED_LEVELS）只抄
+# id 不抄条件词——判据读 frontmatter 明文，不依赖 cg.get 是否已解密。
+def _sensitivity_of(fm):
+    """从 frontmatter 读合法密级；缺/非法返回 None（不猜测）。"""
+    from . import security as _sec
+    s = (fm or {}).get("sensitivity")
+    if s is None:
+        return _sec.DEFAULT_SENSITIVITY
+    try:
+        _sec._rank(str(s))
+        return str(s)
+    except Exception:
+        return None
+
+
+def node_sensitivity(cg, nid):
+    """读节点密级：优先索引快照（元数据明文），回退读文件；判不了返回 None。"""
+    e = ((getattr(cg, "index", None) or {}).get("nodes") or {}).get(nid)
+    if e is not None and e.get("sensitivity") is not None:
+        return _sensitivity_of(e)
+    node = cg.get(nid)
+    if not node:
+        return None
+    return _sensitivity_of(node.get("frontmatter") or {})
+
+
+def derive_sensitivity(cg, nids):
+    """派生节点密级 = 来源锚点最高档；任一来源判不了 → None（fail-closed）。"""
+    from . import security as _sec
+    best = None
+    for nid in nids:
+        s = node_sensitivity(cg, nid)
+        if s is None:
+            return None
+        if best is None or _sec._rank(s) > _sec._rank(best):
+            best = s
+    return best
+
+
+# 生效条件：cg.get(nid) 为假值（None/{}）时返回 None；否则取 fm=node.get("frontmatter") or {}、content=node.get("content") or ""，返回 {'grams': bigrams(forgetting.payload(content)), 'pos','neg': consistency.condition_terms(fm, content) 的结果, 'layer': fm.get("layer"), 'sensitivity': _sensitivity_of(fm)}；加密档返回 grams/pos/neg 为空集、encrypted=True，不抄条件词；
 def _node_terms_and_grams(cg, nid):
     """读取节点并返回 (payload 二元组, 正条件词面, 负条件词面)；不可读返回 None。"""
-    from . import consistency, forgetting
+    from . import consistency, forgetting, crypto
     from .mdcg import bigrams          # 惰性导入：避开 mdcg↔subgraph 循环
+    from . import security as _sec
+    e = ((getattr(cg, "index", None) or {}).get("nodes") or {}).get(nid)
+    if e is not None:
+        if not _sec.visible_to(cg, e):
+            return None
+        if e.get("sensitivity") is not None:
+            sens = _sensitivity_of(e)
+            if sens is None:
+                return {"grams": set(), "pos": set(), "neg": set(),
+                        "layer": e.get("layer"), "sensitivity": None,
+                        "unjudgeable": True}
+            if crypto.is_encrypted_level(sens):   # v0.9.0：加密档判定走单点谓词
+                return {"grams": set(), "pos": set(), "neg": set(),
+                        "layer": e.get("layer"), "sensitivity": sens,
+                        "encrypted": True}
+    elif _has_visibility_guard(cg) and not _sec.node_visible(cg, nid):
+        return None
     node = cg.get(nid)
     if not node:
         return None
     fm = node.get("frontmatter") or {}
     content = node.get("content") or ""
+    sens = _sensitivity_of(fm)
+    if sens is None:
+        return {"grams": set(), "pos": set(), "neg": set(),
+                "layer": fm.get("layer"), "sensitivity": None,
+                "unjudgeable": True}
+    if crypto.is_encrypted_level(sens) or crypto.is_encrypted(content):   # v0.9.0：加密档判定走单点谓词
+        return {"grams": set(), "pos": set(), "neg": set(),
+                "layer": fm.get("layer"), "sensitivity": sens, "encrypted": True}
     grams = bigrams(forgetting.payload(content))
     pos, neg = consistency.condition_terms(fm, content)
-    return {"grams": grams, "pos": pos, "neg": neg, "layer": fm.get("layer")}
+    return {"grams": grams, "pos": pos, "neg": neg, "layer": fm.get("layer"),
+            "sensitivity": sens}
 
 
 # 生效条件：pool 初取 cg.index 的 nodes 键，layer 为假值（None/""）时不按层过滤、否则只留 e.get("layer")==layer 的 nid，ids 为真值时只留 str(x) 属于该集合的 nid；pool 排序后 truncated=len(pool)>int(max_nodes)、并截为前 int(max_nodes) 个；只有 _node_terms_and_grams 返回非 None 且 grams 非空的节点进 cache；对 cache 键两两比较——无公共 bigram 跳过、jaccard 小于 float(min_jaccard) 跳过、condition_distinct 的 distinct 为假或 overlap > float(max_cond_overlap) 跳过，其余成候选并按 (-jaccard,a,b) 排序；返回 scanned、compared、candidates=out[:int(limit)]、total_candidates、truncated、note；
@@ -359,15 +643,21 @@ def separation_pairs(cg, layer=None, ids=None, max_nodes=SEP_MAX_NODES,
           truncated, note}。只读，不写盘。
     """
     from . import consistency
+    max_nodes_i = _safe_nonneg_int(max_nodes, "max_nodes", SEP_MAX_NODES)
+    limit_i = _safe_nonneg_int(limit, "limit", SEP_MAX_PAIRS)
+    min_jac_f = _safe_finite_float(min_jaccard, "min_jaccard")
+    max_ov_f = _safe_finite_float(max_cond_overlap, "max_cond_overlap")
     nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    has_vis = _has_visibility_guard(cg)
     pool = [nid for nid, e in list(nodes.items())
-            if (not layer or e.get("layer") == layer)]
+            if (not has_vis or _entry_visible(cg, e))
+            and (not layer or (e or {}).get("layer") == layer)]
     if ids:
         want = {str(x) for x in ids}
         pool = [nid for nid in pool if nid in want]
     pool.sort()
-    truncated = len(pool) > int(max_nodes)
-    pool = pool[:int(max_nodes)]
+    truncated = len(pool) > max_nodes_i
+    pool = pool[:max_nodes_i]
     cache = {}
     for nid in pool:
         got = _node_terms_and_grams(cg, nid)
@@ -384,13 +674,13 @@ def separation_pairs(cg, layer=None, ids=None, max_nodes=SEP_MAX_NODES,
                 continue
             compared += 1
             jac = inter / float(len(gi | gj) or 1)
-            if jac < float(min_jaccard):
+            if jac < min_jac_f:
                 continue
             a, b = keys[i], keys[j]
             cd = consistency.condition_distinct(
                 cache[a]["pos"], cache[a]["neg"],
                 cache[b]["pos"], cache[b]["neg"])
-            if not cd["distinct"] or cd["overlap"] > float(max_cond_overlap):
+            if not cd["distinct"] or cd["overlap"] > max_ov_f:
                 continue                       # 条件相同 → 是重复，不是分离
             out.append({
                 "a": a, "b": b,
@@ -403,7 +693,7 @@ def separation_pairs(cg, layer=None, ids=None, max_nodes=SEP_MAX_NODES,
             })
     out.sort(key=lambda x: (-x["jaccard"], x["a"], x["b"]))
     return {"scanned": len(keys), "compared": compared,
-            "candidates": out[:int(limit)],
+            "candidates": out[:limit_i],
             "total_candidates": len(out), "truncated": truncated,
             "note": "只读候选；apply=True 才写分离边"}
 
@@ -551,17 +841,35 @@ def _uniq_terms(term_sets, limit=99):
 # 生效条件：bigrams(" ".join(clue_terms)) 为空时返回 []；否则遍历 pool，cg.get(nid) 为假值、或 forgetting.payload 后 bigrams 为空、或与 clue_grams 无交集时跳过，否则 jac=inter/len(并集 or 1)、exact 为 clue_terms 中非空且作为子串出现在 body 的个数，score=jac+0.05*exact，仅 score >= RECON_MIN_SCORE 才收录，最终按 (-score, nid) 排序返回；
 def _anchor_scores(cg, pool, clue_terms):
     """按词面重合给候选锚点打分（返回 [(nid, score, shared, exact)]，降序）。"""
-    from . import forgetting
+    from . import crypto, forgetting, security as _sec
     from .mdcg import bigrams
     clue_grams = bigrams(" ".join(clue_terms))
     if not clue_grams:
         return []
+    nodes_map = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    has_vis = _has_visibility_guard(cg)
     scored = []
     for nid in pool:
+        e = nodes_map.get(nid)
+        if has_vis:
+            if isinstance(e, dict):
+                if not _sec.visible_to(cg, e):
+                    continue
+            elif not _sec.node_visible(cg, nid):
+                continue
+        if isinstance(e, dict) and e.get("sensitivity") is not None:
+            esens = _sensitivity_of(e)
+            if esens is None or crypto.is_encrypted_level(esens):
+                continue
         node = cg.get(nid)
         if not node:
             continue
-        body = forgetting.payload(node.get("content") or "")
+        fm = node.get("frontmatter") or {}
+        raw_content = node.get("content") or ""
+        fsens = _sensitivity_of(fm)
+        if fsens is None or crypto.is_encrypted_level(fsens) or crypto.is_encrypted(raw_content):
+            continue
+        body = forgetting.payload(raw_content)
         grams = bigrams(body)
         if not grams:
             continue
@@ -577,25 +885,54 @@ def _anchor_scores(cg, pool, clue_terms):
     return scored
 
 
-# 生效条件：对 anchor_ids 中每个 nid，cg.get(nid) 为假值跳过，否则取 fm 与 consistency.condition_terms 得 pos/neg，per[nid] 记为 {"effective": sorted(pos)[:8], "non_applicable": sorted(neg)[:8]}；返回 common=_shared_terms(pos_sets)、individual=_uniq_terms(pos_sets) 中不在 common 的项、non_applicable=_uniq_terms(neg_sets)、declared=list(declared_terms or [])、per_anchor=per；
+# 生效条件：对 anchor_ids 中每个 nid 合成条件空间——加密档锚点不读正文条件词（per 记空集、不进 pos_sets/neg_sets），其余取 fm 与 consistency.condition_terms 得 pos/neg，per[nid] 记为 {"effective": sorted(pos)[:8], "non_applicable": sorted(neg)[:8]}；返回 common=_shared_terms(pos_sets)、individual=_uniq_terms(pos_sets) 中不在 common 的项、non_applicable=_uniq_terms(neg_sets)、declared=list(declared_terms or [])、per_anchor=per、sensitivity=derive_sensitivity(cg, anchor_ids)；
 def _condition_space(cg, anchor_ids, declared_terms=None):
     """合成锚点群的条件空间：共同条件 / 个别条件 / 不适用条件 / 逐锚点明细。"""
-    from . import consistency
-    pos_sets, neg_sets, per = [], [], {}
+    from . import consistency, crypto, security as _sec
+    nodes_map = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    has_vis = _has_visibility_guard(cg)
+    pos_sets, neg_sets, per, visible_anchors = [], [], {}, []
+    disk_sens_overrides = {}
     for nid in anchor_ids:
+        e = nodes_map.get(nid)
+        if has_vis:
+            if isinstance(e, dict):
+                if not _sec.visible_to(cg, e):
+                    continue
+            elif not _sec.node_visible(cg, nid):
+                continue
+        visible_anchors.append(nid)
+        if isinstance(e, dict) and e.get("sensitivity") is not None:
+            sens = _sensitivity_of(e)
+            if sens is None or crypto.is_encrypted_level(sens):   # v0.9.0：加密档/不可判密级 fail-closed
+                per[nid] = {"effective": [], "non_applicable": []}
+                continue
         node = cg.get(nid)
         if not node:
             continue
         fm = node.get("frontmatter") or {}
-        pos, neg = consistency.condition_terms(fm, node.get("content") or "")
+        raw_content = node.get("content") or ""
+        fm_sens = _sensitivity_of(fm)
+        disk_sens_overrides[nid] = fm_sens
+        if fm_sens is None or crypto.is_encrypted_level(fm_sens) or crypto.is_encrypted(raw_content):
+            per[nid] = {"effective": [], "non_applicable": []}
+            continue
+        pos, neg = consistency.condition_terms(fm, raw_content)
         pos_sets.append(pos)
         neg_sets.append(neg)
         per[nid] = {"effective": sorted(pos)[:8], "non_applicable": sorted(neg)[:8]}
     common = _shared_terms(pos_sets)
     individual = [t for t in _uniq_terms(pos_sets) if t not in common]
+    eff_sens = derive_sensitivity(cg, visible_anchors)
+    if eff_sens is not None:
+        for fm_sens in disk_sens_overrides.values():
+            eff_sens = _higher_sensitivity(eff_sens, fm_sens)
+            if eff_sens is None:
+                break
     return {"common": common, "individual": individual,
             "non_applicable": _uniq_terms(neg_sets),
-            "declared": list(declared_terms or []), "per_anchor": per}
+            "declared": list(declared_terms or []), "per_anchor": per,
+            "sensitivity": eff_sens}
 
 
 # 生效条件：以 cg.index["nodes"] 为节点池（layer 为真时只保留 layer 等于该值的节点，池按 max_nodes 截断），由 clues 词项与 ids 收集锚点并截取 limit 个，锚点为空则返回 status="blindspot" 且 condition_space=None，否则返回 status="reconstructed"（neighbors 为真时按链邻接补边并在 max_nodes 内补节点，apply 为真且算出的 scene_id 尚不在 nodes 中时再写入该情境节点并记日志）；
@@ -612,25 +949,30 @@ def reconstruct_scene(cg, clues=None, ids=None, conditions=None, layer=None,
     """
     from . import chain
     t0 = time.time()
+    max_nodes_i = _safe_nonneg_int(max_nodes, "max_nodes", RECON_MAX_NODES)
+    limit_i = _safe_nonneg_int(limit, "limit", RECON_MAX_ANCHORS)
     nodes = (getattr(cg, "index", None) or {}).get("nodes") or {}
+    has_vis = _has_visibility_guard(cg)
+    vis_nodes = {nid: e for nid, e in list(nodes.items())
+                 if not has_vis or _endpoint_visible(cg, nodes, nid)}
     clue_terms = _clue_terms(clues)
     declared = [str(c).strip().lower() for c in (conditions or []) if str(c).strip()]
     want_ids = [str(x) for x in (ids or []) if str(x).strip()]
 
-    # 线索里若直接写了节点 id，也算显式锚点
+    # 线索里若直接写了节点 id，也算显式锚点（仅限可见节点）
     for t in clue_terms:
-        if t in nodes and t not in want_ids:
+        if t in vis_nodes and t not in want_ids:
             want_ids.append(t)
 
-    pool = [nid for nid, e in list(nodes.items())
+    pool = [nid for nid, e in list(vis_nodes.items())
             if (not layer or (e or {}).get("layer") == layer)]
-    truncated = len(pool) > int(max_nodes)
+    truncated = len(pool) > max_nodes_i
     pool.sort()
-    pool = pool[:int(max_nodes)]
+    pool = pool[:max_nodes_i]
 
     anchors, missing = [], []
     for nid in want_ids:
-        if nid in nodes:
+        if nid in vis_nodes:
             anchors.append({"node_id": nid, "score": 1.0, "source": "explicit"})
         else:
             missing.append(nid)
@@ -642,7 +984,7 @@ def reconstruct_scene(cg, clues=None, ids=None, conditions=None, layer=None,
             anchors.append({"node_id": nid, "score": score, "source": "lexical",
                             "shared_bigrams": inter, "exact_hits": exact})
             have.add(nid)
-    anchors = anchors[:int(limit)]
+    anchors = anchors[:limit_i]
 
     base = {"ok": True, "action": "reconstruct", "op": "insight",
             "clues": clue_terms, "requested_ids": want_ids, "layer": layer,
@@ -669,10 +1011,12 @@ def reconstruct_scene(cg, clues=None, ids=None, conditions=None, layer=None,
         for nid in anchor_ids:
             outs = (adj.get(nid) or [])[:RECON_NEIGHBOR_LIMIT]
             for tgt, e in outs:
+                if has_vis and tgt not in vis_nodes:
+                    continue
                 rel = chain.edge_rel(e)
                 edges.append({"from": nid, "to": tgt, "relation": rel,
                               "evidence": (e or {}).get("evidence")})
-                if tgt not in seen and len(node_ids) < int(max_nodes):
+                if tgt not in seen and len(node_ids) < max_nodes_i:
                     seen.add(tgt)
                     node_ids.append(tgt)
 
@@ -701,7 +1045,13 @@ def reconstruct_scene(cg, clues=None, ids=None, conditions=None, layer=None,
         sid = RECON_SCENE_PREFIX + hashlib.sha1(
             "|".join(sorted(node_ids)).encode("utf-8")).hexdigest()[:10]
         written = False
-        if sid not in nodes:
+        sens = cs.get("sensitivity")
+        if sens is None:
+            append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                "t": time.time(), "action": "reconstruct", "scene": None,
+                "anchors": list(anchor_ids), "clues": clue_terms,
+                "reason": "sensitivity_not_judgeable", "actor": actor})
+        elif sid not in nodes:
             common_txt = "；".join(cs["common"][:6]) or "（未提炼出共同条件）"
             neg_txt = "；".join(cs["non_applicable"][:6]) or "（未判定）"
             body = (
@@ -713,15 +1063,36 @@ def reconstruct_scene(cg, clues=None, ids=None, conditions=None, layer=None,
                 "# 不适用条件：%s\n"
                 % ("、".join(clue_terms[:6]) or "线索", common_txt, len(anchor_ids),
                    "、".join(anchor_ids), neg_txt))
+            has_priv_dom = any(
+                _node_has_private_domain(cg, aid, entry=vis_nodes.get(aid))
+                for aid in anchor_ids
+            )
+            scene_tags = ["scene", "reconstructed"]
+            if has_priv_dom:
+                scene_tags.append("域:私密")
             cg.add(sid, body, layer="contextual",
-                   tags=["scene", "reconstructed"], importance=0.4,
-                   verification_basis="other", reconstructed_from=list(anchor_ids),
+                   tags=scene_tags, importance=0.4,
+                   verification_basis="other", sensitivity=sens,
+                   reconstructed_from=list(anchor_ids),
                    clues=list(clue_terms), confidence=confidence,
                    actor=actor)
-            append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
-                "t": time.time(), "action": "reconstruct", "scene": sid,
-                "anchors": list(anchor_ids), "clues": clue_terms,
-                "common": cs["common"], "confidence": confidence, "actor": actor})
+            try:
+                from . import security as _sec
+                _high = (_sec._rank(str(sens)) > _sec._rank(_sec.DEFAULT_SENSITIVITY)
+                         or has_priv_dom)
+            except Exception:
+                _high = bool(has_priv_dom)
+            if _high:
+                append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                    "t": time.time(), "action": "reconstruct", "scene": sid,
+                    "anchors": list(anchor_ids), "clues": clue_terms,
+                    "common": [], "condition_terms_withheld": True,
+                    "confidence": confidence, "actor": actor})
+            else:
+                append_jsonl(os.path.join(cg.root, MAINTAIN_LOG), {
+                    "t": time.time(), "action": "reconstruct", "scene": sid,
+                    "anchors": list(anchor_ids), "clues": clue_terms,
+                    "common": cs["common"], "confidence": confidence, "actor": actor})
             invalidate_cache(cg)
             written = True
         out["scene_id"] = sid

@@ -356,12 +356,17 @@ def main():
           and any("layer_denied" in str(x) for x in (prop.get("skipped") or [])),
           "exc=%s prop=%s" % (exc6, str(prop)[:150]), live=True)
     sustain = _secured(_princ("sustain"))
-    ok7, exc7, out7 = _raises(sustain.set_verification, s_ok, "doubted",
+    # #377（2026-10-14，Lead 授权）：夹具由 "doubted" 改 "verified"——s_ok 是
+    # layer="self"（受保护层）且无 verification_state（=unverified），原夹具的
+    # unverified→doubted 是**降级**，按 protect.is_protected 的既有口径必须被层保护
+    # 拦下；本腿原意是「同层正当写面未被（N209 层闸）收紧误伤」，改用**推进**
+    # unverified→verified 后原意由它继续覆盖，断言结构一字未改。
+    ok7, exc7, out7 = _raises(sustain.set_verification, s_ok, "verified",
                               reason="sustain 自层运维", actor="n209-sustain")
     check("3c 反向腿：sustain（layers=('self',)）对 self 层节点推进仍成功"
           "（同层正当写面未被收紧误伤）",
           ok7 and isinstance(out7, dict) and out7.get("ok") is True
-          and _vstate(sustain, s_ok)[0].get("verification_state") == "doubted",
+          and _vstate(sustain, s_ok)[0].get("verification_state") == "verified",
           "exc=%s out=%s" % (exc7, str(out7)[:100]), live=True)
 
     # ---------- ④ 搬迁写面单点：_move_layer ----------
@@ -431,8 +436,11 @@ def main():
           < win_mv.index("self._write_node(")
           and "layer=to_layer" in win_mv and "layer=from_layer" in win_mv,
           "n=%d" % win_mv.count("protect.require_layer("))
-    check("5c MdCGSecure.verify 的闸已从「仅 falsified」放宽到三态全覆盖",
-          'v in ("confirmed", "weakened", "falsified")' in win_v
+    # 2026-11-02：新增 superseded（#732 配套）也是「对被验证内容的写」，与三态
+    # 共用同一道层写闸——判据字符串同步为四态，覆盖面只增不减（只看三个旧态
+    # 会让第四个又变成「零闸分支」，正是 N209 的形态）。
+    check("5c MdCGSecure.verify 的闸已从「仅 falsified」放宽到三态全覆盖（+superseded）",
+          'v in ("confirmed", "weakened", "falsified", "superseded")' in win_v
           and "protect.require_layer(" in win_v
           and '== "falsified"' not in win_v,
           "win_len=%d" % len(win_v))

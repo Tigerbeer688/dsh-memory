@@ -39,11 +39,36 @@ ENUMS = {
     _ENV_SLEEP_MERGE: tuple(_sl.SLEEP_MERGE_MODES),
     "IMGSKILL_BACKEND": ("auto", "magick", "pillow"),
     "MDCG_SCORE_MODE": ("legacy", "jaccard"),
+    "MDCG_VALUES_GATE": ("off", "observe", "enforce"),
+    "MDCG_INTENT_TICK": ("observe", "off"),
+}
+
+#: 源码只认 "1" 为真值的 env 开关（人工核验：读点是 `os.environ.get(X) == "1"`，
+#: 因此 "true"/"yes"/"on" 在运行时不生效；校验器必须按同口径拒收，避免「报合法但实际关」。
+TRUE_LITERALS = {
+    "MDCG_RETRIEVAL_PIPELINE": ["1"],
+    "MDCG_SEMANTIC": ["1"],
+    "MDCG_UNIFY_QUERY": ["1"],
+    "MDCG_REACH": ["1"],
+    "MDCG_REACH_DIFFUSE": ["1"],
+    "MDCG_EN_ATOMS": ["1"],
+    "MDCG_HOTCACHE": ["1"],
+    "MDCG_QMD_SYS": ["1"],
+    "MDCG_PROPOSAL_EMOTION": ["1"],
+    "MDCG_POOLING": ["1"],
+    "MDCG_READ_CACHE": ["1"],
 }
 
 #: 明显带值域约束的数值参数（**人工核验**，取自源码夹取/断言；未列者不约束）。
 #: 值 = (下限, 上限, 类型)；None 表示该侧不约束。
+EMPTY_TRUE_LITERALS = {"MDCG_D_META", "MDCG_RECONCILE"}
+
+EMPTY_TRUE_LITERALS = {"MDCG_D_META", "MDCG_RECONCILE"}
+
 RANGES = {
+    "MDCG_GATE_S1_MIN_COVERAGE": (0.0, 1.0, "float"),
+    "MDCG_INTENT_INTERVAL": (0.0, None, "float"),
+    "MDCG_MAX_COMPARE_CAP": (1, None, "int"),
     "MDCG_BUCKET_MIN_SIM": (0.0, 1.0, "float"),
     "MDCG_SPREAD_GAIN": (0.0, 1.0, "float"),
     "MDCG_SPREAD_DECAY": (0.0, 1.0, "float"),
@@ -82,10 +107,22 @@ def _fmt_anchor(e):
     return f"`{a['file']}::{sym}`"
 
 
+# 生效条件：text 经 str() 后竖线转 "\\|"、换行转空格并 strip，返回该串；不校验真值/类型。
+def _cell(text):
+    """表格单元格转义单点（issue #171；与 scripts/render_discipline.py::_cell 同款）。
+
+    病象：单元格裸拼接——登记文本/用户原话里的竖线被 markdown 读成列分隔符，
+    整行多出一格、整张表错位。
+    为什么只做转义：单元格是**数据**不是 markdown——值逐字保留（含竖线），只把
+    「数据里的竖线」与「表格分隔符」机械分开；无竖线的单元格输出与修复前逐字相同。
+    """
+    return str(text).replace("|", "\\|").replace("\n", " ").strip()
+
+
 def _rows_for(entries, cols):
     out = []
     for e in entries:
-        out.append("| " + " | ".join(cols(e)) + " |")
+        out.append("| " + " | ".join(_cell(c) for c in cols(e)) + " |")
     return out
 
 
@@ -131,8 +168,10 @@ def render_doc(cr) -> str:
     L.append("| name | kind | repo | 值域类型 | 备注 |")
     L.append("|---|---|---|---|---|")
     for r in cr.env_catalog():
-        L.append(f"| {r['name']} | {r['kind']} | {r['repo']} | {r['domain']} | "
-                 f"{r['notes']} |")
+        # issue #171：环境面表格同走转义单点（值域列含竖线不再破表）。
+        L.append("| %s | %s | %s | %s | %s |"
+                 % (_cell(r['name']), _cell(r['kind']), _cell(r['repo']),
+                    _cell(r['domain']), _cell(r['notes'])))
     L.append("")
 
     cols = (lambda e: [e["name"], e["kind"], "是" if e["tunable"] else "否",
@@ -153,13 +192,40 @@ def _rule_for(e):
     r = {"type": e.get("value_type") or "str"}
     name = e.get("env_name") or e["name"]
     # ① 真开关/失败放行语义 → 布尔
-    if e.get("semantic") in ("on", "off", "fail-open"):
+    dom = e.get("domain") or ""
+    if dom.startswith("bool:"):
+        # 域带真值词表（"bool:1" = 源码判 == "1"）⇒ **严格布尔**：真值词表以源码为准
+        # （issue #138：此前一律给宽词表 true/yes/on，与源码 == "1" 语义**相反**）
         r["type"] = "bool"
         r["bool_like"] = True
+        r["true_literals"] = [x for x in dom[5:].split(",") if x]
+    elif e.get("semantic") in ("on", "off", "fail-open") and e.get("value_type") in (None, "str", "bool"):
+        r["type"] = "bool"
+        r["bool_like"] = True
+    # env_flag 的源码口径恒为 `os.environ.get(X) == "1"`（只认 "1" 为真）：
+    # 若只给 bool_like 宽词表，校验器会认 "true" 而运行时实际是关（issue #138 同型）。
+    if (r.get("type") == "bool" and e.get("semantic") != "value"
+            and (e.get("anchor") or {}).get("how") == "env_flag"):
+        r["true_literals"] = ["1"]
+
+    if name in TRUE_LITERALS:
+        r["type"] = "bool"
+        r["bool_like"] = True
+        r["true_literals"] = list(TRUE_LITERALS[name])
+    if name in EMPTY_TRUE_LITERALS:
+        r["allow_empty"] = True
+    # ①b 域带枚举（"enum:a|b"）⇒ 枚举约束（覆盖 semantic 推出的布尔；issue #138 · EN_ATOMS）
+    if dom.startswith("enum:"):
+        r["type"] = "str"
+        r["enum"] = [x for x in dom[5:].split("|") if x]
+        r.pop("bool_like", None)
+        r.pop("true_literals", None)
     # ② 已知枚举 → 枚举约束
     if name in ENUMS:
         r["type"] = "str"
         r["enum"] = list(ENUMS[name])
+        r.pop("bool_like", None)      # 枚举键不该再接受 "1"/"true" 当合法值
+        r.pop("true_literals", None)
     # ③ 已知数值值域 → 数值类型 + 上下限
     if name in RANGES:
         lo, hi, t = RANGES[name]
@@ -211,12 +277,25 @@ def coerce(name, raw):
     """
     r = RULES.get(name)
     if r is None:
-        return True, raw, None
+        return False, None, f"{name}: 未登记校验规则"
     t = r["type"]
     if isinstance(raw, bool):
         return True, raw, None
     if t == "bool" and r.get("bool_like"):
         s = str(raw)
+        if s == "" and r.get("allow_empty"):
+            return True, True, None
+        tl = r.get("true_literals")
+        if tl:
+            # 严格开关：源码判 == "<lit>"，故真值只认该词表、假值只认明确假值，其余**拒收**
+            # （fail-closed：不把 "true" 这类会被源码当假的写法静默放过）
+            if s in tuple(tl):
+                return True, True, None
+            if s in _FALSE:
+                return True, False, None
+            return False, None, (name + ": 该开关源码判 == " + repr(tl[0])
+                                 + "，只接受 " + repr(tuple(tl) + _FALSE)
+                                 + "；得到 " + repr(raw))
         if s in _TRUE:
             return True, True, None
         if s in _FALSE:
@@ -266,9 +345,25 @@ CASES = (
     (_ENV_AUTONOMY_MODE, "god", False),
     (_ENV_SLEEP_MERGE, "auto", True),
     (_ENV_SLEEP_MERGE, "later", False),
+    ("MDCG_RETRIEVAL_PIPELINE", "1", True),
+    ("MDCG_RETRIEVAL_PIPELINE", "true", False),
     ("MDCG_HOTCACHE", "1", True),
     ("MDCG_HOTCACHE", "0", True),
     ("MDCG_HOTCACHE", "maybe", False),
+    ("MDCG_INTENT_TICK", "observe", True),
+    ("MDCG_INTENT_TICK", "off", True),
+    ("MDCG_VALUES_GATE", "enforce", True),
+    ("MDCG_VALUES_GATE", "invalid", False),
+    ("MDCG_INTENT_INTERVAL", "1800.0", True),
+    ("MDCG_INTENT_INTERVAL", "-1", False),
+    ("MDCG_EN_ATOMS", "1", True),
+    ("MDCG_EN_ATOMS", "0", True),
+    ("MDCG_EN_ATOMS", "norm", False),
+    ("MDCG_MAX_COMPARE_CAP", "abc", False),
+    ("MDCG_GATE_S1_MIN_COVERAGE", "abc", False),
+    ("MDCG_D_META", "", True),
+    ("MDCG_RECONCILE", "", True),
+    ("NOT_REGISTERED_CONFIG", "1", False),
 )
 
 

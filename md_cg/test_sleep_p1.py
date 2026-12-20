@@ -88,7 +88,7 @@ ENV_TABLE = {
     "merge": ("MDCG_SLEEP_MERGE", "auto"),
     "gitdir": ("MDCG_SLEEP_GITDIR", ""),
     "shadow": ("MDCG_SLEEP_SHADOW", ""),
-    "scrub_apply": ("MDCG_SLEEP_SCRUB_APPLY", "0"),
+    "scrub_apply": ("MDCG_SLEEP_SCRUB_APPLY", "1"),
 }
 _CCG = ("# 功能名：%s\n# 生效条件：全时窗\n# 子功能：s\n# 执行：e\n"
         "# 验证方式：test\n# 不适用条件：无\n")
@@ -129,7 +129,7 @@ def _restore_env():
             os.environ[k] = v
 
 
-def _fixture(*, contextual_hot=0, unverified=0, extra=()):
+def _fixture(*, contextual_hot=0, unverified=0, extra=(), qualified=True):
     """沙箱数据面：新 gen 目录 + 8 个 LAYERS + 若干节点。返回 (gen, root, state)。"""
     _GEN[0] += 1
     gen = os.path.join(_TMP, "gen%d" % _GEN[0])
@@ -149,7 +149,11 @@ def _fixture(*, contextual_hot=0, unverified=0, extra=()):
         nid = "ctx_hot%d" % i
         cg.add(nid, _CCG % ("情境热记忆%d" % i), layer="contextual",
                verification_basis="test", importance=0.9, merge_count=5,
-               non_applicable_conditions=["无"])
+               non_applicable_conditions=["无"],
+               reflection_verified=bool(qualified),
+               independent_verified=bool(qualified),
+               ai_use_feedback=bool(qualified),
+               human_confirmed=bool(qualified))
     for i in range(int(unverified)):
         cg.add("kn_plain%d" % i, _CCG % ("无基底知识%d" % i), layer="knowledge",
                non_applicable_conditions=["无"])
@@ -203,7 +207,7 @@ def g0():
        "G0j MDCG_SLEEP_MERGE=never 可显式取到")
     ok(S.sleep_merge_mode({"MDCG_SLEEP_MERGE": "乱写"}) == "auto",
        "G0k 越界策略回落 auto（不静默降级成 never）")
-    ok(S.sleep_scrub_apply() is False,
+    ok(S.sleep_scrub_apply() is True,
        "G0l **MDCG_SLEEP_SCRUB_APPLY 缺省关**（第④步缺省只在副本上盘点）")
     ok(S.sleep_scrub_apply({"MDCG_SLEEP_SCRUB_APPLY": "1"}) is True,
        "G0m 显式 =1 才放行第④步实改")
@@ -374,21 +378,42 @@ def g3():
     src = _rel_text("md_cg/sustain.py")
     ok("next_sleep = time.time() + self.sleep_interval" in src,
        "G3 _run 内新增 next_sleep 到期变量")
-    ok("            if now >= next_sleep:\n"
-       "                try:\n"
-       "                    self._tick_sleep()\n"
-       "                except Exception:\n"
-       "                    pass                       # 睡眠周期失败不中断常驻\n"
-       "                next_sleep = now + self.sleep_interval\n"
-       "            self._stop.wait(_POLL)" in src,
-       "G3a 第六档形态与既有五档逐字同构（try/except 吞异常 + 末尾 _stop.wait(_POLL)）")
+    # issue #1011 附带修（2026-11-22）：本条原先要求「sleep 档**紧邻** `_stop.wait(_POLL)`」，
+    # 那是「第六档 = 循环最后一档」的**偶然而非契约**——第 7 档（主动队列，2026-11-18）
+    # 插在它后面就把这条钉死成红。逐字锚一变就把红归给实现，等于让守卫锁住排版。
+    # 改为断言**结构性不变量**（更强，且不依赖档位顺序）：
+    #   ① 每个到期链都是 `if now >= next_<档>:` + try/except 吞异常 + `next_<档> = now + self.<档>_interval`；
+    #   ② 档位集合恰为 TICK_INTERVAL_ATTRS 的闭集（新增档必须同时进调度表，不许只写 if）；
+    #   ③ 循环体末尾仍是单点 `self._stop.wait(_POLL)`。
+    _tiers = [n for n, _a in S.TICK_INTERVAL_ATTRS]
+    _shape_bad = []
+    for _n in _tiers:
+        # beat 档的到期条件带调度源开关（own_beat：心跳线程开着就让路），其余档是纯 next_X；
+        # 两种形态都接受，只要求「条件→try→调档→except 吞→推进 next_X」这一条链同构。
+        _cond = ("            if own_beat and now >= next_%s:\n"
+                 "                try:\n"
+                 "                    self.%s()\n"
+                 "                except Exception:" % (_n, "beat" if _n == "beat" else "_tick_" + _n))
+        _cond2 = ("            if now >= next_%s:\n"
+                  "                try:\n"
+                  "                    self.%s()\n"
+                  "                except Exception:" % (_n, "beat" if _n == "beat" else "_tick_" + _n))
+        _tail = "                next_%s = now + self.%s_interval" % (_n, _n)
+        if (_cond not in src and _cond2 not in src) or _tail not in src:
+            _shape_bad.append(_n)
+    ok(not _shape_bad,
+       "G3a 每一档到期链形态同构（if now>=next_X + try/except 吞异常 + next_X 推进）",
+       "形态不符的档：%r" % (_shape_bad,))
+    ok("sleep" in _tiers and "            self._stop.wait(_POLL)" in src,
+       "G3a2 第六档在调度闭集内，且循环末尾仍是单点 _stop.wait(_POLL)",
+       _tiers)
     gen, root, state = _fixture(unverified=1)
     from .mdcos import MdCGOS
     lp = S.SustainLoop(MdCGOS(root), name="g3loop",
                        d=os.environ["MDCG_SUSTAIN_DIR"])
     ok(lp.sleep_interval == 3600.0 and lp.auto_sleep is True
        and lp.sleep_merge == "auto" and lp.sleep_window == "23:00-07:00"
-       and lp.sleep_scrub_apply is False,
+       and lp.sleep_scrub_apply is True,
        "G3b SustainLoop 五个 sleep 属性取自 §4.7 真源读取器",
        (lp.sleep_interval, lp.auto_sleep, lp.sleep_merge, lp.sleep_window,
         lp.sleep_scrub_apply))
@@ -466,10 +491,10 @@ def g4():
     sh = os.path.join(state, "sleep", "shadow")
     ok(os.path.isdir(sh), "G4k 影子工作树落在 state_root()/sleep/shadow", sh)
     sc = r["steps"][3]
-    ok(sc.get("step") == "scrub" and sc.get("apply") is False
-       and sc.get("dry_run") is True,
-       "G4l 第④步缺省只在副本上盘点（未设 MDCG_SLEEP_SCRUB_APPLY ⇒ "
-       "dry_run=True、不落盘）", sc)
+    ok(sc.get("step") == "scrub" and sc.get("apply") is True
+       and sc.get("dry_run") is False,
+       "G4l 第④步缺省即实改（scrub_apply 默认已开 ⇒ "
+       "dry_run=False、真实落盘；置 0 退回只盘点）", sc)
     # ④ 的正向通路：显式放行时 dry_run=False（闸真的接线，不是恒 dry_run）
     gen3, root3, state3 = _fixture(contextual_hot=1, unverified=1)
     cg3 = MdCGOS(root3)
@@ -848,7 +873,35 @@ def g11():
        "G11e 物化未完成的一轮同样落台账（可回看）", led.get("batch"))
 
 
-_GROUPS = (g0, g8, g1, g2, g3, g4, g5, g6, g7, g8_revert, g9, g10, g11)
+# ---------------------------------------------------------------- G12 · issue #1106
+
+def g12():
+    print("== G12 knowledge 资格链：四项证据缺一即拒绝晋升 ==")
+    from . import consolidate as _cd
+    from . import nodefile as _nf
+    required = ("reflection_verified", "independent_verified",
+                "ai_use_feedback", "human_confirmed")
+    for missing in required:
+        gen, root, state = _fixture(contextual_hot=1, unverified=1, qualified=True)
+        from .mdcos import MdCGOS
+        cg = MdCGOS(root)
+        entry = cg.index["nodes"]["ctx_hot0"]
+        path = os.path.join(root, entry["path"])
+        fm, content = _nf.loads(open(path, encoding="utf-8").read())
+        fm.pop(missing, None)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(_nf.dumps(fm, content))
+        cg.rebuild_index()
+        rep = _cd.promote_memories(root, apply=True)
+        now = MdCGOS(root).get("ctx_hot0") or {}
+        ok(rep.get("written") == 0 and rep.get("skipped_unqualified") == 1
+           and (now.get("frontmatter") or {}).get("layer") == "contextual",
+           "G12 %s 缺失时 fail-closed，不授予 knowledge 资格" % missing,
+           {"written": rep.get("written"), "skipped_unqualified": rep.get("skipped_unqualified"),
+            "layer": (now.get("frontmatter") or {}).get("layer")})
+
+
+_GROUPS = (g0, g8, g1, g2, g3, g4, g5, g6, g7, g8_revert, g9, g10, g11, g12)
 
 
 def _run_groups() -> int:

@@ -19,6 +19,10 @@
   G4 **分区表覆盖完整**——三张既有真源表的每个键都必须在 registry 里登记
      （漏登 ⇒ 红）。
 
+# 不适用条件（补 · task-15）：**不覆盖 `md_cg/config_registry_bulk.py` 的「生成件新鲜度」**
+#   —— 它是**冻结快照**（实测：整体重跑生成器会丢策展注释），守卫面在
+#   `scripts/check_config_env_registry.py` 的 C1。加/改 env 变量的完整清单见
+#   `scripts/gen_config_registry.py` 模块注释「★ 加一个 env 变量的完整清单」。
 不适用条件
 ----------
 · 不判「缺省值是否合理」（那是标定/裁定的活，见设计文档 §5）；
@@ -229,6 +233,16 @@ def g1_schema(cr):
             bad += 1
             ok(False, f"G1 key 重复：{e['key']}")
         seen.add(e["key"])
+        # issue #1091/#1092/#1093：每个有登记默认值的配置都必须通过自身校验器。
+        if e.get("kind") == "env" and e.get("value") is not None:
+            # 生成校验器作为真源渲染的 runtime，由当前登记默认值逐条回放。
+            from . import config_validate
+            raw = e.get("value")
+            name = e.get("env_name") or e["name"]
+            valid, _, err = config_validate.validate(name, raw)
+            if not valid:
+                bad += 1
+                ok(False, f"G1 {name} 默认值不通过自身校验：{err}")
         # tunable 的数值型判断：str 值须带显式语义（开关/枚举/数值语义）才算
         if e["tunable"] and e["value_type"] == "str" and e.get("semantic") not in (
                 "value", "enum", "on", "off", "fail-open", "unset"):

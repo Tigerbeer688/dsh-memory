@@ -175,11 +175,35 @@ def load_tool():
     return mod
 
 
+_DECLARED_ROOTS = None
+
+
+def declare_roots(tmp: str) -> None:
+    """显式声明本守卫的读写白名单根（`MDCG_INGEST_ROOT`，多根）。
+
+    2026-10-10 裁定 dsh #85 选 A 之后，`check_path_root` 未配置该变量时**不再放开**：
+    回落记忆库根 / 工作区，于是本守卫的每个 tempfile 夹具路径都被拒（`op=ref` 与
+    `probe_src` 全段 PermissionError）。本守卫此前**从未设置该变量**（全文件零
+    `os.environ` 引用），缺陷不在被测实现而在守卫自己——它把「部署声明可读写根」
+    这一步漏了，读数被误当成「实现坏了」并长期挂在「已知基线红」里。
+
+    **必须可重入**：被测工具 `scripts/_mdcg_reindex_dshlogs.py` 按设计清 `ENV_CLEAN`
+    （含 `MDCG_INGEST_ROOT`，它要求白名单由命令行显式给出、不靠环境），所以每跑一次
+    工具都要重新声明一次，否则守卫侧自己的 `probe_src` 又被拒。
+    """
+    global _DECLARED_ROOTS
+    _DECLARED_ROOTS = tmp + os.pathsep + REPO
+    os.environ["MDCG_INGEST_ROOT"] = _DECLARED_ROOTS
+
+
 def run_tool(argv: list) -> tuple:
     """直调入口 main(argv)（沙箱友好）：返回 (rc, 每会话报告, TOTAL, stderr)。"""
     buf_out, buf_err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         rc = TOOL.main(list(argv))
+    if _DECLARED_ROOTS:
+        # 工具按设计清 ENV_CLEAN ⇒ 守卫侧的白名单声明失效；在此重新声明（见 declare_roots）。
+        os.environ["MDCG_INGEST_ROOT"] = _DECLARED_ROOTS
     # TOOL.main 顶部 clean_env() 会清掉白名单 env（ENV_CLEAN「白名单绝不靠环境定」），
     # 登记在每次调用后补回——否则后续 src 校验回落到记忆库根、拒系统临时区。
     _register_ingest_roots()
@@ -337,16 +361,24 @@ def guard_boundary(tmp: str) -> None:
              ("tempdir 之外", os.path.dirname(tempfile.gettempdir()), tr),
              ("转写根自身", tr, tr),
              ("转写根的**大小写变体**", tr.upper(), tr),
-             ("活库形态尾段", os.path.join(tmp, "AEIS", "data", "mdcg"), tr)]
+             ("活库形态尾段", os.path.join(tmp, "AEIS", "data", "mdcg"), tr),
+             ("活库形态小写", os.path.join(tmp, "aeis", "data", "mdcg"), tr),
+             ("活库形态混合大小写", os.path.join(tmp, "AeIs", "Data", "MdCg"), tr)]
     for label, r, t in cases:
         try:
             TOOL.guard_root(r, t)
             ck("0a[拒绝 %s]" % label, False, "未拒：%r" % (r,))
         except ValueError:
             ck("0a[拒绝 %s]" % label, True)
-    ck("0b[normcase 判据存在] 大小写变体的归一结果相等",
-       TOOL._norm(tr) == TOOL._norm(tr.upper()),
-       (TOOL._norm(tr), TOOL._norm(tr.upper())))
+    # normcase 在 Windows 折叠大小写，在 POSIX 保留；不能把 Windows 语义套给 Linux。
+    expected = os.path.normcase(os.path.realpath(os.path.abspath(tr.upper())))
+    ck("0b[normcase 判据存在] 大小写变体遵从宿主路径语义",
+       TOOL._norm(tr.upper()) == expected, (TOOL._norm(tr.upper()), expected))
+    if os.name != "nt":
+        case_variant = os.path.join(tmp, "G0", "TR")
+        ck("0b[POSIX不同路径] 同一临时根下大小写不同的路径不误拦",
+           TOOL._norm(tr) != TOOL._norm(case_variant)
+           and bool(TOOL.guard_root(case_variant, tr)))
     ck("0c[放行] tempfile 之下的库根", bool(TOOL.guard_root(lib, tr)))
 
 
@@ -572,11 +604,11 @@ def guard_dangling(tmp: str, sroot: str) -> None:
             ck("4f[删转写] 指路离线再生（服务态不写临时目录）",
                "repair" in (rd.get("rematerialize") or ""), rd.get("rematerialize"))
             # regenerable 免清退：dry_run 里不出现，且实做后节点仍在
-            pl = refindex.prune_dangling(cg, dry_run=True, max_nodes=5000)
+            pl = refindex.prune_dangling(cg, dry_run=True, max_nodes=20000)
             ck("4g[regenerable 免清退] dry_run 候选为空且计数透出",
                pl.get("candidates") == 0 and pl.get("regenerable_skipped", 0) >= len(ns),
                (pl.get("candidates"), pl.get("regenerable_skipped"), len(ns)))
-            refindex.prune_dangling(cg, max_nodes=5000)
+            refindex.prune_dangling(cg, max_nodes=20000)
             ck("4h[regenerable 免清退] 实做后节点仍在库",
                cg.get(nid) is not None and cg.get(nid) is not None)
             # 反向对照：非 regenerable 的悬空 doc 节点**必须**被列入
@@ -587,7 +619,7 @@ def guard_dangling(tmp: str, sroot: str) -> None:
             refindex.add_items(cg, [fake], kind="doc_ref",
                                root=os.path.join(tmp, "g4", "nope"))
             fid = docindex.node_id(fake)
-            pl2 = refindex.prune_dangling(cg, dry_run=True, max_nodes=5000)
+            pl2 = refindex.prune_dangling(cg, dry_run=True, max_nodes=20000)
             ck("4i[反向对照] 非 regenerable 的悬空节点被列入（判据有判别力）",
                fid in (pl2.get("pruned") or []) or pl2.get("candidates", 0) >= 1,
                (pl2.get("candidates"), (pl2.get("pruned") or [])[:3]))
@@ -625,7 +657,7 @@ def guard_regenerable_after_rebuild(tmp: str, sroot: str) -> None:
                                 for e in after.values()), sorted(after))
         # 删转写 → 全部 dangling：但「可再生」必须仍生效（第二判据靠 doc_ref.src）
         os.remove(tr_path(tr, "ws-a", "sess-1"))
-        pl = refindex.prune_dangling(cg, dry_run=True, max_nodes=5000)
+        pl = refindex.prune_dangling(cg, dry_run=True, max_nodes=20000)
         ck("4s[heal 后] 无 regenerable 标签仍免清退（判据不依赖标签存活）",
            pl.get("candidates") == 0 and pl.get("regenerable_skipped", 0) >= len(after),
            (pl.get("candidates"), pl.get("regenerable_skipped"), len(after)))
@@ -887,6 +919,7 @@ def guard_p2_search_readback(tmp: str, sroot: str) -> None:
     cg = open_lib(lib, can_write=False)
     try:
         stale = readable = 0
+        stale_ids = []
         for nid in old_ids:
             node = cg.get(nid)
             _kd, ref = refindex.ref_of(node)
@@ -895,6 +928,7 @@ def guard_p2_search_readback(tmp: str, sroot: str) -> None:
                 readable += 1
                 if got.get("hash_match") is False:
                     stale += 1
+                    stale_ids.append(nid)
         ck("7g[无静默/stale] 旧条目仍**可读**（text 取回）且按哈希判为 stale，计数非零",
            stale > 0 and readable > 0, (stale, readable, len(old_ids)))
         print("      [P2④ 插入后·重跑前] 旧节点 %d 条：可读 %d · 判 stale %d（计数非零=%s）"
@@ -926,7 +960,9 @@ def guard_p2_search_readback(tmp: str, sroot: str) -> None:
 
         # ---- 生产读面（mcp_server op=ref action=read）：同一单点 read_ref + 两层状态 ----
         from md_cg.mcp_server import call_tool
-        nid0 = (_res4[0][0].get("id") if _res4 else None)
+        # 必须选已被插话影响的旧节点；搜索第一条可能是新插入的正常节点。
+        # 按 id 固定选择，不依赖搜索分数或路径哈希在不同平台的排序。
+        nid0 = sorted(stale_ids)[0] if stale_ids else None
         _kd, ref0 = refindex.ref_of(cg.get(nid0))
         lines4 = _read_lines(tp)
         want0 = "\n".join(lines4[max(0, int(ref0["lineno"]) - 1):max(0, int(ref0["end"]))])
@@ -1099,6 +1135,8 @@ def main(argv=None) -> int:
         print("!! 红基线模式：md_cg/logref.py 经定点变异 —— %s ⇒ 「id 撞即跳」"
               % "；".join(lbl for lbl, _a, _r in _MUTATIONS))
     tmp = tempfile.mkdtemp(prefix="n203_p1_guard_")
+    _prev_ingest = os.environ.get("MDCG_INGEST_ROOT")
+    declare_roots(tmp)                    # 部署声明（见 declare_roots 的说明）
     try:
         sroot = make_fixture(tmp)
         for label, fn in SECTIONS:
@@ -1110,6 +1148,12 @@ def main(argv=None) -> int:
                    % (type(exc).__name__, exc, traceback.format_exc()[-400:]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        global _DECLARED_ROOTS
+        _DECLARED_ROOTS = None
+        if _prev_ingest is None:
+            os.environ.pop("MDCG_INGEST_ROOT", None)
+        else:
+            os.environ["MDCG_INGEST_ROOT"] = _prev_ingest
     print("\n结果：PASS %d / FAIL %d" % (PASS, FAIL))
     if FAILS:
         print("失败项：" + "；".join(FAILS))

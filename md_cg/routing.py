@@ -14,6 +14,8 @@
 因此路由键 = 归一化提取的「域」，而非四元组哈希。写入侧与查询侧共用本模块，
 保证两侧同构（风险2 的前提：查询构造的键必须与写入键落在同一空间）。
 """
+import json
+import os
 import math
 import re
 import hashlib
@@ -29,6 +31,107 @@ _SKELETON_TAIL = re.compile(r"(知识点)?内容\s*[（(]按骨架填充[)）]\s
 ORPHAN = "orphan"
 
 
+# 生效条件：text 为任意对象（None 按空串）时返回 str(text) 的 NFKC 归一结果；不 strip、不改大小写——**本仓 NFKC 口径的唯一单点**。
+def nfkc_text(text) -> str:
+    """NFKC 归一的**唯一单点**（全角/半角、兼容字形收口，issue #362b/c）。
+
+    `normalize_domain`（路由键）与 `mdcg.neg_condition_hits` / `mdcg.strip_boundary_terms`
+    （负条件判据与边界摘词面）都经此函数取 NFKC。为什么必须抽成函数：本仓的返工教训
+    是「两份实现 + 注释写着同源 = 口径必分叉」（见 `mdcg.py` 里 `_ccg_line` 的副本案）。
+    仓内**不得**再出现第二处 NFKC 归一实现（本模块的单点是唯一入口）——由
+    `md_cg/test_issue362_neg_condition.py` 的 E 组做源码面单点断言钉死。
+    """
+    return unicodedata.normalize("NFKC", "" if text is None else str(text))
+
+
+#: 繁→简折叠表（#362c 机制 · #607 接真表）。
+#:
+#: issue #607 的「四件齐备」已落：
+#:   ① 真实表：OpenCC `TSCharacters.txt`（Apache-2.0），vendored 在 `md_cg/data/opencc/`，
+#:      来源/许可/sha256 见同目录 `PROVENANCE.json`；
+#:   ② 许可：Apache-2.0（表头自带声明）；
+#:   ③ 覆盖声明：产物 `md_cg/data/trad_to_simp.json` 的 coverage 字段逐项写清收哪些
+#:      （单字符键 + 单目标）、排除哪些（多目标歧义 / 多字符键）；
+#:   ④ 反向腿：**不生成** 简→繁 猜测表——未覆盖字符原样返回（不猜）。
+#:
+#: 懒加载：文件缺失/损坏 ⇒ 空表（诚实跳过，行为与 #362c 时期一致），不抛错。
+TRAD_TO_SIMP = {}
+_TABLE_LOADED = False
+_TABLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "data", "trad_to_simp.json")
+
+
+# 生效条件：表尚未加载且数据文件存在时读入一次；文件缺失/损坏则保持空表（不抛错、不猜）
+def _load_table_once() -> None:
+    global TRAD_TO_SIMP, _TABLE_LOADED
+    if _TABLE_LOADED:
+        return
+    _TABLE_LOADED = True
+    try:
+        with open(_TABLE_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        table = data.get("table") or {}
+        TRAD_TO_SIMP = {str(k): str(v) for k, v in table.items()
+                        if len(str(k)) == 1 and len(str(v)) == 1}
+    except Exception:
+        TRAD_TO_SIMP = {}   # 诚实跳过：没有表就没有折叠
+
+
+# 生效条件：无参时返回覆盖声明（哪些进表 / 哪些被排除）；表文件缺失返回 available=False
+def table_coverage() -> dict:
+    """覆盖声明（issue #607 第③件）：哪些进表、哪些被排除，逐项可复核。"""
+    _load_table_once()
+    try:
+        with open(_TABLE_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {"available": False, "path": _TABLE_PATH,
+                "note": "表文件缺失/损坏：折叠为空表（不猜）"}
+    out = {k: v for k, v in data.items() if k != "table"}
+    out["available"] = bool(data.get("table"))
+    out["path"] = _TABLE_PATH
+    return out
+
+
+# 生效条件：无参时返回当前生效的繁→简折叠表（{单字符 str: 单字符 str}）；默认即模块级 `TRAD_TO_SIMP`（空表）。
+def trad_to_simp() -> dict:
+    """繁简折叠表的**读取单点**（#362c 注入点之一；#607 起懒加载真表）。"""
+    _load_table_once()
+    return TRAD_TO_SIMP
+
+
+# 生效条件：table 为 {单字符 str: 单字符 str} 映射时把它设为当前折叠表并返回旧表；table 为假值时复原为空表（返回旧表）。
+def set_trad_to_simp(table) -> dict:
+    """繁简折叠表的**写入单点**（#362c）：真源一旦确定，只在此处接入。
+
+    守卫用它注入 2~3 条**测试用**映射，证明「表一旦有，c 项链路就是通的」——
+    这条非恒真对照要证明的是**机制到位**，而不是「现在没有表」。
+    """
+    global TRAD_TO_SIMP
+    old = TRAD_TO_SIMP
+    TRAD_TO_SIMP = dict(table or {})
+    return old
+
+
+# 生效条件：text 为任意对象（None 按空串）时返回「NFKC → casefold → 繁简折叠（表非空时）」的结果；不删空白、不改标点，除这三步外不做任何其它归一。
+def fold_variants(text) -> str:
+    """检索/判据面的**字符归一人**（#362b/c）：NFKC → casefold → 繁简折叠。
+
+    NFKC 走与 `normalize_domain` 同一个 `nfkc_text` 单点，故两侧**同口径**；
+    casefold 追加大小写折叠（`4G`/`4g`、`PDF`/`pdf`）；繁简折叠表**当前为空**
+    （见 `TRAD_TO_SIMP`），表非空时逐字符替换。
+
+    刻意**不做**超出这三步的任何归一（不删标点、不并同音、不做拼音）——过度归一
+    与归一缺失同样是缺陷：守卫 K 组有 `C++`/`A-B`/`Ⅳ`/`ß` 的非恒真对照把
+    「哪些改写是可接受的既有口径、哪些是越界」逐条钉住。
+    """
+    s = nfkc_text(text).casefold()
+    table = trad_to_simp()
+    if table:
+        s = "".join(table.get(ch, ch) for ch in s)
+    return s
+
+
 # 生效条件：raw 为真值时按 NFKC 归一化并 strip，最多 3 轮剥离 _INSTANCE_TAIL（无变化即停）、再剥 _SKELETON_TAIL、空白转下划线后返回；raw 为假值（None/空串）或处理后为空串时返回 ORPHAN。
 def normalize_domain(raw: str) -> str:
     """把自由文本的域描述归一化成稳定的短键。
@@ -39,7 +142,7 @@ def normalize_domain(raw: str) -> str:
     """
     if not raw:
         return ORPHAN
-    s = unicodedata.normalize("NFKC", str(raw)).strip()
+    s = nfkc_text(raw).strip()
     # 反复剥离实例名尾巴（可能叠加两层，见上面第三个例子）
     for _ in range(3):
         new = _INSTANCE_TAIL.sub("", s)

@@ -7,7 +7,7 @@
   · 源＝`md_cg/state_events.py` 的 append-only 台账 `<root>/_state_events.jsonl`；
   · 查询时**现算**——不落盘、不建缓存、不写任何盘面文件；
   · 台账追加一条，投影立刻随之变化（无缓存、无物化表 ⇒ 无第二真源、无漂移面）；
-  · 本模块**只读**台账（经 `state_events.read`；`append` 归 `state_events`）。
+  · 本模块**只读**台账（经 `state_events.iter_read`；`append` 归 `state_events`）。
 
 投影单元字段（设计稿 §3 表逐字）：
     subject / slot / value / state(active|retired) / t_from / t_to /
@@ -16,6 +16,7 @@
 回放规则（分组键 `(subject, slot)`，组内按 `state_events.read()` 的**落盘序**）：
   · `value` 自 None 起：事件 `new` 非空 → `value=new`；`new` 空（撤回）→ `value=None`
     且 `state=retired`；其后带值事件自然复活（事件序自然处理，无特判分支）。
+    「空」＝ `None` **或空白字符串**（#375，2026-10-14；判据单点 `state_events.is_void`（#383：本体在源模块，本模块只绑定））。
   · `state`：**最后一个事件的形态**决定——`new` 空 → `'retired'`；否则 `'active'`。
   · 区间（取值一律用事件行的 `t` 落账时间戳，不另算时间）：
     `t_from`/`seq_from` ＝**最后产生当前值**的那条事件的 `t`/`seq`（retired 态＝
@@ -25,14 +26,27 @@
   · `tier` ＝最后有值事件的顶层 `tier` 透传（`append(extra=…)` 会把 extra 并入行
     顶层，故「extra.tier」与「行顶层 tier」是同一处）；缺失（键不在或为 None）→
     `TIER_UNSPECIFIED`——**不编造**。
-  · `alternatives` / `blindspots`：本批**结构在场、恒为空列表**——「同期未决值」与
-    「声明缺口」的判定口径**后置**（P1 事件行尚无该信号），**不得臆造填充**。
+  · `alternatives`（**本批已落地**，判据见下）；`blindspots` 仍**结构在场、恒为空列表**
+    ——「声明缺口」的判定口径**后置**（P1 事件行尚无该信号），**不得臆造填充**。
+
+  `alternatives` 判据（本批，2026-11-02）——**只读面，写侧一字未动**：
+    定义为「该槽位**曾被断言过、且不等于当前值**的去重值集合」（保持首次出现序）。
+    · 明确**不用**「同一时间窗」判「同期」：台账 `t` 是 `time.time()` **记账时刻**，
+      不是事件发生时刻；`seq` 是调用方给的轮/序号且**可缺省为 None**。
+      拿它们做时间窗判据会把「相隔很久的两次记账」误判成同期 ⇒ 违背「不臆造」。
+    · 因此本字段的语义是**历史遗留候选**，比设计稿「同期未决值」弱——已在
+      `docs/eval/` 读数文档中标注定级，不冒充强语义。
+    · retired 态（值已撤回）下，被撤回的值**仍进 alternatives**（可回溯）；
+      复位后当前值不入 alternatives，更旧的遗留值仍在。
+    · `history=False` 的快速路径（`_project_current_page`）**不保留历史**，
+      算不出本字段 ⇒ 恒返回空列表，并在返回值上如实标注 `alternatives_partial=True`
+      （**不静默给一个看起来完整的空**）。
   · `history` ＝该槽位全部事件原样（每条＝事件行的 `t/seq/old/new/kind/evidence/
     actor` 七字段，值不改写；缺键取 None）；`history=False` 时**不带该键**。
 
 撤回判据取 **payload**（`new` 为空）而不是 `kind` 标签：台账口径是「撤回＝old 有值而
 new 为空」（`state_events` 模块头），且该模块明言「分类本身不进判据（记账不判语义）」
-——两者一致时等价；冲突时以 payload 为准（不按标签改写数据）。判据单点＝`_is_void`。
+——两者一致时等价；冲突时以 payload 为准（不按标签改写数据）。判据单点＝`state_events.is_void`（#383：本体在**源模块**，本模块只绑定不实现）。
 
 过滤与排序：`subject`/`slot` 为 None 不加过滤（该过滤**委托** `state_events.read`，
 此处不写第二套条件解析）；`include_retired=False` 剔除 `state=='retired'` 的单元；
@@ -46,8 +60,9 @@ CLI（纯只读人工入口，**恒可用、无开关**）：
 CLI 是人工排查入口（只读、不改任何状态）。
 
 不适用条件：本模块**不判语义**——「不是事实」的言语（玩笑/元层/回忆转述）之消歧
-标记（`not_fact` 等）不在本批（P1 事件行无该信号）；`alternatives`/`blindspots` 的
-真值判定亦未落地（见上，恒空列表）。跨库/多租户合并不在此（单库＝单台账）。
+标记（`not_fact` 等）不在本批（P1 事件行无该信号）；`blindspots` 的真值判定亦
+未落地（见上，恒空列表）。`alternatives` **已落地**（历史遗留候选，见上判据段）。
+跨库/多租户合并不在此（单库＝单台账）。
 """
 from __future__ import annotations
 
@@ -65,10 +80,14 @@ TIER_UNSPECIFIED = "unspecified"
 _HIST_FIELDS = ("t", "seq", "old", "new", "kind", "evidence", "actor")
 
 
-# 生效条件：rec 为台账记录 dict——`rec.get("new")` 为 None 时返回 True（撤回/值作废），非 None 时返回 False；入参非 dict 时按 `.get` 抛 AttributeError（台账读面保证为 dict，不吞错）。
-def _is_void(rec) -> bool:
-    """撤回判据（单点）：`new` 为空＝值作废、无新值（口径见模块头）。"""
-    return rec.get("new") is None
+# 生效条件：rec 为台账记录 dict——直接绑定**源模块**判据 `state_events.is_void`（同一函数对象）：`rec.get("new")` 为 None，或为字符串且 `str.strip()` 后为空（含全空白串）时返回 True（撤回/值作废）；其余（非 None 且非空白字符串，含数字 0、False、非空串）返回 False；入参非 dict 时按 `.get` 抛 AttributeError（台账读面保证为 dict，不吞错）。
+#: 撤回判据**单点**（#375 口径 ＋ #383 同源上收）：本体在**源模块**
+#: `state_events.is_void`（记录面，`None` ∪ 空白串）。本模块**只绑定、不实现**——
+#: 「同一语义在两个落点各写一份判据」正是 #375（投影侧）与 #383（写入口侧）的同一
+#: 病灶形态；绑定同一函数对象即结构性消除该形态。守卫
+#: `md_cg/test_issue383_state_event_write_gate.py` 以 AST 面「全仓含两条腿的判据实现恰
+#: 1 处」＋「本模块里它是绑定不是 def」＋运行时 `is` 同一性三条断言钉住。
+_is_void = state_events.is_void
 
 
 # 生效条件：rec 为一条台账记录 dict 时，返回含 _HIST_FIELDS 七键（缺键取 None）的新 dict——字段集＝单元 schema 的 history 条目逐字（不并入行内其余顶层键：新增键即「发明字段」，故限定枚举）；值原样不改写、不改写入参。
@@ -77,7 +96,30 @@ def _hist_item(rec) -> dict:
     return {k: rec.get(k) for k in _HIST_FIELDS}
 
 
-# 生效条件：subject/slot 为分组键、recs 为同组记录（**非空**，落盘序）、history 为真值时——按模块头回放规则返回单元 dict（含 history 键）；history 为假值时同一单元但不带 history 键；recs 为空时抛 IndexError（组由记录现场建成，恒非空，不吞错）。
+# 生效条件：recs 为同组台账记录（落盘序）、value 为当前值——返回该槽位**曾被断言过、且不等于当前值**的去重值列表（保持首次出现序）；撤回事件（`_is_void`）不计，当前值不计；去重按相等比较线性进行（**不用 set**：`new` 可以是不可哈希的 dict/list）。
+def _alternatives_of(recs, value) -> list:
+    """该槽位**曾被断言过、且不等于当前值**的去重值（保持首次出现序）。
+
+    判据见模块头：只读历史 `new` 的非空值，剔除当前值；**不用时间窗/seq 判「同期」**
+    （台账 `t` 是记账时刻、`seq` 可缺省），故语义是「历史遗留候选」而非强「同期未决」。
+
+    去重**不用 `set`**：台账是外部可写面，`new` 可以是任意 JSON 值（dict/list），
+    不可哈希 ⇒ `set` 会抛 `TypeError`（本批实测踩到，见
+    `test_state_projection_streaming` 的 dict 值用例）。改用线性「已见列表 + 相等比较」：
+    槽位值个数极小，O(n²) 无实际代价，且对 dict/list/None/数字一律成立。
+    """
+    out = []
+    for rec in recs:
+        if _is_void(rec):
+            continue
+        v = rec.get("new")
+        if v == value:
+            continue
+        if v not in out:
+            out.append(v)
+    return out
+
+
 def _replay(subject, slot, recs, *, history=True) -> dict:
     """单组回放：现值 / 档位 / 区间 / 变迁史（规则逐条见模块头）。"""
     value = None
@@ -94,12 +136,14 @@ def _replay(subject, slot, recs, *, history=True) -> dict:
         # 全程无有值事件（孤立撤回）：起端无可溯源 ⇒ None（不编造）。
         t_from, seq_from = None, None
         tier = TIER_UNSPECIFIED
+        kind, ttl = None, None
     else:
         lv = recs[last_valued]
         t_from, seq_from = lv.get("t"), lv.get("seq")
         tier = lv.get("tier")
         if tier is None:
             tier = TIER_UNSPECIFIED
+        kind, ttl = lv.get("kind"), lv.get("ttl")
     # 覆盖者：retired 态＝撤回事件（最后一条，闭合点＝值作废时刻）；否则＝有值事件的
     # **下一条**事件（存在则闭合，不存在＝None＝未闭合）；两者共用同一取舍。
     nxt = (len(recs) - 1) if retired else (
@@ -113,59 +157,158 @@ def _replay(subject, slot, recs, *, history=True) -> dict:
             "t_from": t_from, "t_to": t_to,
             "seq_from": seq_from, "seq_to": seq_to,
             "tier": tier,
-            # 结构在场、恒空：判定口径后置（模块头，不得臆造填充）。
-            "alternatives": [], "blindspots": [],
+            "kind": kind,
+            "ttl": ttl,
+            # alternatives 本批已落地（判据见模块头）；blindspots 仍后置、恒空。
+            "alternatives": _alternatives_of(recs, value),
+            "blindspots": [],
             "event_count": len(recs)}
     if history:
         unit["history"] = [_hist_item(r) for r in recs]
     return unit
 
 
-# 生效条件：recs 为台账记录序列（落盘序，可空）时——按 (subject, slot) 分组（组序＝首现序）后按 (str(subject), str(slot)) 字典序稳定排序，逐组经 _replay；include_retired 为假时剔除 state=='retired' 的单元，为真时全留；返回单元列表（recs 为空返回 []）；history 透传 _replay（假时不带 history 键）。
+# 生效条件：recs 为落盘序记录（可迭代、可空）时——history=True 经共享分页回放单点返回全量单元；history=False 与 `project_page` 走**同一归约器**（`_project_current_page`），保证两条入口同口径（否则 alternatives 在两条路上一真一空）；include_retired 为假时剔除退役单元；不改写入参记录。
 def _project(recs, *, include_retired=False, history=True) -> list:
-    """记录序列 → 单元列表（project 与 status 共用的回放单点）。"""
+    """落盘序记录 → 全量投影；流式分组后逐组释放原始记录。
+
+    history=False 必须与 `project_page(history=False)` 同源：两处若各走一条路，
+    `alternatives` 会出现「一条路径有真值、另一条恒空」的口径分叉
+    （`test_state_projection_streaming` 的 L46/L49 就是钉这条的）。
+    """
+    if not history:
+        return _project_current_page(recs, include_retired=include_retired)[1]
+    return _project_history_page(recs, include_retired=include_retired,
+                                 history=history)[1]
+
+
+# 生效条件：完整消费落盘序 recs 后，按稳定字典序只构造 limit 条结果（None 为全量，负数归零）；总数不受 limit 影响；被过滤和超额单元不构造 history。
+def _project_history_page(recs, *, include_retired=False, history=True,
+                          limit=None) -> tuple:
+    """一次扫描，分组后只为本页单元回放/构造历史，返回 (总数, 单元)。"""
     groups = {}
     for rec in recs:
         key = (rec.get("subject"), rec.get("slot"))
         groups.setdefault(key, []).append(rec)
     # 排序键经 str() 归一：台账是外部可写面（append-only），非字符串 subject/slot 会让
     # 裸元组比较抛 TypeError；字符串形态（正常）下与裸元组字典序逐位一致。
-    out = []
+    cap = None if limit is None else max(0, int(limit))
+    out, total = [], 0
     for key in sorted(groups, key=lambda k: (str(k[0]), str(k[1]))):
-        unit = _replay(key[0], key[1], groups[key], history=history)
-        if unit["state"] == "retired" and not include_retired:
+        rows = groups.pop(key)
+        if not include_retired and _is_void(rows[-1]):
             continue
-        out.append(unit)
-    return out
+        total += 1
+        if cap is None or len(out) < cap:
+            out.append(_replay(key[0], key[1], rows, history=history))
+    return total, out
 
 
-# 生效条件：cg 可解析出 root（经 state_events.ledger_path）时——以 state_events.read(cg, subject=subject, slot=slot) 为源（subject/slot 非 None 才过滤，空串亦为合法过滤值）、现算回放，返回单元列表；include_retired=False 剔除 state=='retired' 的单元；history=False 时单元不带 history 键；台账缺失/为空返回 []（不报错）。**零落盘、零缓存**——同一调用序列中台账追加一条，下一次调用结果即变。
+# 生效条件：recs 为落盘序记录迭代器时，返回逐单元现值投影；include_retired 为假时剔除退役单元；每单元只留当前字段，零落盘零缓存。
+def _project_current(recs, *, include_retired=False) -> list:
+    """不保留历史的全量投影（现值归约单点见下）。"""
+    return _project_current_page(recs, include_retired=include_retired)[1]
+
+
+# 生效条件：完整消费 recs；每单元只存计数/最后有值起端/最终闭合端；返回 (总数, 前 limit 条投影)，None 为全量，负数归零；不保留已撤回值正文。
+def _project_current_page(recs, *, include_retired=False, limit=None) -> tuple:
+    """单遍现值投影：每个 (subject, slot) 只保留当前单元，空间随单元数增长。
+
+    不保留事件正文或完整历史；不缓存、不写盘。撤回仍保留最后有值事件的
+    起端与档位，连续撤回使用最后撤回的闭合端；后续有值事件自然复活。
+    """
+    groups = {}
+    for rec in recs:
+        key = (rec.get("subject"), rec.get("slot"))
+        group = groups.get(key)
+        if group is None:
+            # count, last valued event's four required fields, final retraction endpoints.
+            group = [0, None, None]
+            groups[key] = group
+        group[0] += 1
+        if _is_void(rec):
+            group[2] = (rec.get("t"), rec.get("seq"))
+            if group[1] is not None:
+                # Retraction preserves provenance, but its old value is not returned.
+                _, t_from, seq_from, tier = group[1]
+                group[1] = (None, t_from, seq_from, tier)
+        else:
+            group[1] = (rec.get("new"), rec.get("t"), rec.get("seq"), rec.get("tier"))
+            group[2] = None
+    cap = None if limit is None else max(0, int(limit))
+    out, total = [], 0
+    for key in sorted(groups, key=lambda k: (str(k[0]), str(k[1]))):
+        count, valued, closed = groups.pop(key)
+        retired = closed is not None
+        if retired and not include_retired:
+            continue
+        total += 1
+        if cap is not None and len(out) >= cap:
+            continue
+        value, t_from, seq_from, tier = valued if valued is not None else (
+            None, None, None, TIER_UNSPECIFIED)
+        t_to, seq_to = closed if retired else (None, None)
+        out.append({"subject": key[0], "slot": key[1],
+                    "value": None if retired else value,
+                    "state": "retired" if retired else "active",
+                    "t_from": t_from, "t_to": t_to,
+                    "seq_from": seq_from, "seq_to": seq_to,
+                    "tier": TIER_UNSPECIFIED if tier is None else tier,
+                    # 单遍路径**不保留历史** ⇒ 算不出 alternatives。
+                    # 不静默给一个看起来完整的空：如实标注该字段不可得。
+                    "alternatives": [], "alternatives_partial": True,
+                    "blindspots": [], "event_count": count})
+    return total, out
+
+
+# 生效条件：cg 可解析 root 时现算回放；history=False 单遍读取且不保留历史，history=True 返回原样七字段历史；subject/slot 非 None 才过滤；include_retired=False 剔除退役单元；缺失/空台账返回 []。零落盘零缓存，后续追加立即可见。
 def project(cg, subject=None, slot=None, include_retired=False,
             history=True) -> list:
     """槽位寄存器投影（查询时现算）：list[dict]（单元字段见模块头）。
 
-    纯读函数：不改台账、不写盘、不缓存；过滤委托 `state_events.read`（单点），
-    本模块不另写一套条件解析。
+    纯读函数：不改台账、不写盘、不缓存；过滤委托 `state_events.iter_read`
+    （与 read 共用单点），本模块不另写一套条件解析。
     """
-    recs = state_events.read(cg, subject=subject, slot=slot)
-    return _project(recs, include_retired=include_retired, history=history)
+    return project_page(cg, subject=subject, slot=slot,
+                        include_retired=include_retired, history=history,
+                        limit=None)[1]
 
 
-# 生效条件：cg 可解析出 root 时——一次 state_events.read(cg) 后返回只读统计 dict：events（台账记录总数）/ subjects（去重 subject 数）/ slots（去重 slot 数）/ retired（回放后 state=='retired' 的单元数）/ bad_rows（state_events.BAD_ROWS 累计值，坏行采样与告警由该模块负责）；台账缺失/为空时 events/subjects/slots/retired 皆 0。
+# 生效条件：参数与 project 同形；完整扫描同一台账一次后返回 (命中总数, 按原排序前 limit 条单元)；None 返回全量，0/负数只计数；全量坏行诊断保留，零落盘零缓存。
+def project_page(cg, subject=None, slot=None, include_retired=False,
+                 history=True, limit=50) -> tuple:
+    """投影分页：总数精确；未返回的单元不构造结果或七字段历史。
+
+    仍完整读一次台账。history=True 的分组保持全部原始事件，回放后即释放；
+    history=False 仅保留每个单元的当前元数据。limit 不截断事件读取。
+    """
+    recs = state_events.iter_read(cg, subject=subject, slot=slot)
+    if not history:
+        return _project_current_page(recs, include_retired=include_retired, limit=limit)
+    return _project_history_page(recs, include_retired=include_retired, limit=limit)
+
+
+# 生效条件：cg 可解析 root 时——一次完整 iter_read 扫描后返回 events/subjects/slots/retired/bad_rows；每单元只留最后事件是否撤回，不保留历史；空台账计数皆 0，坏行计数与告警仍由 state_events 负责。
 def status(cg) -> dict:
     """台账与投影的只读读数（不计语义、不改任何状态）。
 
-    只读一次台账后回放：`bad_rows` 的口径是「累计**跳过动作次数**」（同一坏行每次
+    只读一次台账后统计：`bad_rows` 的口径是「累计**跳过动作次数**」（同一坏行每次
     read 均计一次，见 `state_events`）——本函数每次调用只产生**一次** read。
     `slots` 为去重**槽位名**数（同一槽位名挂在多个主体下只算一次）；
     `retired` 为回放后退役单元数（值已作废、未复活）。
     """
-    recs = state_events.read(cg)
-    units = _project(recs, include_retired=True, history=False)
-    return {"events": len(recs),
-            "subjects": len({r.get("subject") for r in recs}),
-            "slots": len({r.get("slot") for r in recs}),
-            "retired": sum(1 for u in units if u["state"] == "retired"),
+    subjects, slots, retired_by_key = set(), set(), {}
+    events = 0
+    for rec in state_events.iter_read(cg):
+        subject, slot = rec.get("subject"), rec.get("slot")
+        subjects.add(subject)
+        slots.add(slot)
+        retired_by_key[(subject, slot)] = _is_void(rec)
+        events += 1
+    return {"events": events,
+            "subjects": len(subjects),
+            "slots": len(slots),
+            "retired": sum(retired_by_key.values()),
             "bad_rows": state_events.BAD_ROWS}
 
 

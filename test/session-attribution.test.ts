@@ -21,13 +21,13 @@
  *   ③ 读取隔离：autoRecall 的 timeline 只带本会话；
  *   ④ **取值每步稳定**：本块按 v0.4.8 契约每步都 push，session 取值若中途翻转会白付
  *      两份快照 → 优先取 ctx 上的会话，其次回落「最近一次 session/event 的会话」；
- *   ⑤ 会话隔离不破坏「每步照旧 push」：同会话连续两步注入块逐字节相同。
+ *   ⑤ 同一会话重复召回保留未变提示，新会话首次召回仍有完整正文。
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { installMemoryHooks, type MemoryHooksOptions } from '../src/hooks.ts'
+import { formatTimelineDecayed, installMemoryHooks, type MemoryHooksOptions } from '../src/hooks.ts'
 
 interface Assembly {
   contexts: Array<{ name: string; text: string }>
@@ -93,7 +93,7 @@ function makeHarness(graph: object, overrides: Partial<MemoryHooksOptions> = {})
   const assemble = async (hostCtx: unknown): Promise<Assembly> => {
     assert.ok(assembleHandlers[0], '应注册 system-prompt/assemble 监听')
     const a: Assembly = { contexts: [], variables: {} }
-    await assembleHandlers[0]!(a, hostCtx, async () => a)
+    for (const h of assembleHandlers) await h(a, hostCtx, async () => a)
     return a
   }
   const send = (session: unknown, event: unknown): void => {
@@ -116,9 +116,16 @@ const toolEvent = (text: string) => ({
   data: { message: { content: [{ type: 'text', text }] } },
 })
 
+test('1099 timeline 格式显式标注来源 session、时间与检索路径', () => {
+  const body = formatTimelineDecayed({ items: [{ id: 'x', layer: 'contextual', session: 'sess-A', start: 1796400000, end: 1796400010, preview: '历史项' }] })
+  assert.ok(body.includes('workspace=unknown') && body.includes('harness=unknown') && body.includes('session=sess-A') && body.includes('via=timeline') && body.includes('time='), body)
+  const missing = formatTimelineDecayed({ items: [{ id: 'y', layer: 'contextual', preview: '缺来源' }] })
+  assert.ok(missing.includes('session=unknown') && missing.includes('time=unknown..unknown'), missing)
+})
+
 test('① 写入带会话身份：user/assistant/tool 三路都打上 session 归属', async () => {
   const { graph, rememberCalls, readCalls } = makeGraph()
-  const { send } = makeHarness(graph)
+  const { send, assemble } = makeHarness(graph)
 
   send({ id: 'sess_A' }, userEvent('我喜欢猫'))
   send({ id: 'sess_A' }, assistantEvent('好的，记住了'))
@@ -133,9 +140,12 @@ test('① 写入带会话身份：user/assistant/tool 三路都打上 session �
   assert.equal(rememberCalls[0]!.extra['role'], 'user')
   assert.equal(rememberCalls[2]!.extra['role'], 'tool-output')
   // ②′（H2③）：user 路那次语义召回必须显式带会话槽，且与写入同一取值
-  assert.equal(readCalls.length, 1, 'user 路各发起一次语义召回')
-  assert.equal(readCalls[0]!.extra['session'], 'sess_A', '语义召回显式带会话（H2③）')
-  assert.equal(readCalls[0]!.extra['k'], 3, '召回条数语义不变')
+  await assemble({ agent: { session: { id: 'sess_A' } } })
+  assert.equal(readCalls.length, 2, '写入预热一次、当前会话 assemble 再发起一次语义召回')
+  const knowledgeRead = readCalls[readCalls.length - 1]!
+  assert.equal(knowledgeRead.extra['session'], undefined, '跨会话 knowledge 路径不携带 session 过滤')
+  assert.equal(knowledgeRead.extra['k'], 4, '召回条数取 autoRecallLimit')
+  assert.equal(knowledgeRead.extra['layer'], 'knowledge', '跨会话路径只查询明确共享的 knowledge 层')
 })
 
 test('② 宿主未给出会话标识：不编造宿主 id → 显式 unassigned（不落进程随机 sess_*）', async () => {
@@ -154,7 +164,7 @@ test('② 宿主未给出会话标识：不编造宿主 id → 显式 unassigned
     '语义召回同样显式带 unassigned（H2③：不因无标识而变成全库召回）')
 
   await assemble(undefined)
-  assert.deepEqual(timelineCalls[0]!.extra, {}, '自动召回无标识 → 不加过滤（向后兼容）')
+  assert.equal(timelineCalls.length, 0, '自动召回无标识 → fail-closed，不访问未过滤时间线')
 })
 
 test('③ 自动召回按会话隔离：只读 ctx 上标明的本会话', async () => {
@@ -169,7 +179,7 @@ test('③ 自动召回按会话隔离：只读 ctx 上标明的本会话', async
   assert.deepEqual(timelineCalls[1]!.extra, { session: 'sess_B' })
 })
 
-test('④ 取值每步稳定：ctx 缺省回落最近会话，且不中途翻转', async () => {
+test('④ 每步只用当前 assemble ctx 身份：缺失时不回落到最近会话', async () => {
   const { graph, timelineCalls } = makeGraph()
   const { send, assemble } = makeHarness(graph)
 
@@ -178,33 +188,39 @@ test('④ 取值每步稳定：ctx 缺省回落最近会话，且不中途翻转
 
   await assemble(undefined)
   await assemble(undefined)
-  assert.deepEqual(timelineCalls[0]!.extra, { session: 'sess_S' }, 'ctx 缺省 → 回落最近会话')
-  assert.deepEqual(timelineCalls[1]!.extra, { session: 'sess_S' },
-    '连续两步取值必须一致（否则宿主每步新增快照）')
+  assert.equal(timelineCalls.length, 0, 'ctx 缺省不得复用 session/event 的旧身份')
 
   await assemble({ agent: { session: { id: 'sess_T' } } })
-  assert.deepEqual(timelineCalls[2]!.extra, { session: 'sess_T' }, 'ctx 上的会话优先于回落值')
+  assert.deepEqual(timelineCalls[0]!.extra, { session: 'sess_T' }, 'ctx 上明确给出的身份生效')
 })
 
-test('⑤ 会话隔离不破坏「每步照旧 push」：同会话连续两步注入块逐字节相同', async () => {
+test('⑤ 同会话重复召回提示未变，新会话仍收到全文', async () => {
   const { graph } = makeGraph()
   const { assemble } = makeHarness(graph)
 
   const first = await assemble({ agent: { session: { id: 'sess_A' } } })
   const second = await assemble({ agent: { session: { id: 'sess_A' } } })
+  const third = await assemble({ agent: { session: { id: 'sess_A' } } })
+  const other = await assemble({ agent: { session: { id: 'sess_B' } } })
 
   assert.equal(first.contexts.length, 1, '应注入召回块')
   assert.equal(second.contexts.length, 1, '第二步仍须注入（不许跳过 push）')
-  assert.ok(first.contexts[0]!.text.includes('【灵枢最近记忆】'))
-  assert.equal(first.contexts[0]!.text, second.contexts[0]!.text,
-    '同会话连续两步注入块须逐字节相同 → 宿主不追加新快照')
+  assert.ok(first.contexts[0]!.text.includes('会话记忆预览'))
+  assert.ok(second.contexts[0]!.text.includes('与上一轮相同'))
+  assert.ok(!second.contexts[0]!.text.includes('会话记忆预览'))
+  assert.equal(second.contexts[0]!.text, third.contexts[0]!.text)
+  assert.equal(other.contexts[0]!.text, first.contexts[0]!.text)
 })
 
-test('⑥ 开关尊重既有语义：关掉 autoRecall 则不注册自动召回监听', async () => {
+test('⑥ 开关尊重既有语义：关掉 autoRecall 则不注入召回块（#657 后仍有独立的提醒监听）', async () => {
   const { graph, timelineCalls } = makeGraph()
-  const { assembleHandlerCount } = makeHarness(graph, { autoRecall: false })
+  const { assemble } = makeHarness(graph, { autoRecall: false })
+  const a = await assemble({ agent: { session: { id: 'sess_x', header: {} } } })
 
-  assert.equal(assembleHandlerCount(), 0, 'autoRecall=false 不应注册 system-prompt/assemble 监听')
+  // #657：autoRecall=false 时**提醒消费面仍注册**（独立配置 memory.turnReminder），
+  // 故判据从「零监听」改为行为面：不注入召回块、不发起 timeline 调用。
+  assert.equal(a.contexts.some((c) => c.name === 'lingshu:auto-recall'), false,
+    'autoRecall=false 不应注入召回块')
   assert.equal(timelineCalls.length, 0, 'autoRecall=false 不应发起 timeline 调用')
 })
 
