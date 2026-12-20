@@ -67,7 +67,7 @@ targets:
     enabled: true
     transport: config-key
     slot: system-prompt-key
-    path: '~/.dsh/profiles/web/cordis.patch.yml'
+    path: '~/.dsh/profiles/rc4/cordis.patch.yml'
     entry_id: system-prompt
     key: personaPrefix
     variant: spec
