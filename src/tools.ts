@@ -38,6 +38,10 @@ export const CORE_TOOLS = [
  * 即「完整认知面」。不再区分身体/视觉——那些工具随 aeis 剥离，主仓无对应物。
  * 管理类（forget / restore / review_decide）按映射表裁定「收窄后不留」，不在此列
  * （如需显式启用，用 `tools: ['mdcg_forget', …]` 显式数组——显式配置不受 RISK 限制）。
+ *
+ * ⚠️ 2026-12-21 起此常量**仅作参考文档，不再参与 selectTools 过滤**：brain 已改为
+ * 「服务端全量 - RISK_TOOLS」动态模式（见 selectTools），以便灵枢升级新增工具
+ * 自动进入会话。保留此表只为说明 brain 面原意；改动工具面勿再改这里。
  */
 export const BRAIN_TOOLS = [
   'cg', 'stg',
@@ -96,9 +100,14 @@ export const RISK_TOOLS = new Set([
 /** 按配置筛选工具名（'all' 时排除 RISK_TOOLS 宿主级危险工具）。 */
 export function selectTools(all: string[], selection: ToolSelection): string[] {
   if (selection === 'all') return all.filter((name) => !RISK_TOOLS.has(name))
+  // brain = 完整认知面 = 服务端全量工具 - 风险黑名单（动态）。
+  // 历史坑（2026-12-21）：brain 曾用硬编码 BRAIN_TOOLS 白名单，lingshu 0.12.1
+  // 新增 mdcg_adopt 后服务端 tools/list 有了，但白名单没跟上 → 会话里注册不上 →
+  // 调用报 unknown tool，与文件头"动态拉取、升级零改动"承诺相悖。改为动态后，
+  // 今后灵枢升级新增工具自动进入 brain，只有 RISK_TOOLS 里的管理类危险工具被挡。
+  if (selection === 'brain') return all.filter((name) => !RISK_TOOLS.has(name))
   const allowed = new Set(
     selection === 'core' ? CORE_TOOLS
-      : selection === 'brain' ? BRAIN_TOOLS
       : selection,
   )
   return all.filter((name) => allowed.has(name))
