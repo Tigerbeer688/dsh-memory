@@ -5,7 +5,10 @@
  *   1. 日志节点（正文含「## yyyy-mm-dd」日志段）不注入；已确认教训（correction）
  *      即便含日期段也**必须**注入——黑名单按内容匹配时先豁免教训，避免误杀
  *      （语料里恰有 2 个 correction 节点带日期段，旧版正则按 id/内容一刀切会挡掉）。
- *   2. code_/doc_ 节点不注入；score < 0.1 不注入；同摘要 160 字去重；上限 5 条。
+ *   2. code_/doc_ 节点不注入；无分（score<=0）不注入；同摘要 160 字去重；上限 5 条。
+ *      注：2026-12-22 起门槛由 `score>=0.1` 改为 `score>0`——旧 0.1 是 bm25 分口径，
+ *      0.12.x 上游默认召回改 RRF 分（RRF_K=60，单路 top1≈0.0164），0.1 会把全部
+ *      正常候选整批滤掉，教训块从未注入（见 rrf-score-threshold.test.ts）。
  *   3. knowledge 召回出口只传 md_cg/protocol.py「read」白名单内的参数
  *      （{ k, layer }）。事故记录：上一稿曾改走 graph.recall 并传
  *      paths=[...,'semantic']，read 处理器与协议白名单都不收——被静默丢弃、
@@ -97,14 +100,14 @@ const HARD_RULE = [
 const DUP_A = '# 功能名 重复摘要节点A\n正文：同一段摘要用于去重验证，超过二十个字符即可。'
 const DUP_B = '# 功能名 重复摘要节点A\n正文：同一段摘要用于去重验证，超过二十个字符即可。'
 
-test('生产路径候选过滤：日志节点挡、correction 豁免、code/低分/去重生效、只传白名单参数', async () => {
+test('生产路径候选过滤：日志节点挡、correction 豁免、code/无分/去重生效、只传白名单参数', async () => {
   const results = [
     item('knowledge/orphan/mem_logdaily0001.md', 0.35, ['市场洞察', '主线'], LOG_CONTENT),
     item('mem_lessonwithdate01.md', 0.25, ['correction', '已确认教训'], LESSON_WITH_DATE),
     item('mem_plainlesson00001.md', 0.20, ['correction', '已确认教训'], PLAIN_LESSON),
     item('mem_hardrule0000001.md', 0.30, ['hard_rule', '铁律'], HARD_RULE),
     item('code_abc123.md', 0.90, ['code:function'], 'export function foo(a) { return a } 通用词'),
-    item('mem_lowscore000001.md', 0.05, ['correction', '已确认教训'], PLAIN_LESSON + '（低分副本）'),
+    item('mem_zeroscore000001.md', 0, ['correction', '已确认教训'], PLAIN_LESSON + '（无分副本）'),
     item('mem_dup_a.md', 0.15, ['correction'], DUP_A),
     item('mem_dup_b.md', 0.15, ['correction'], DUP_B),
   ]
@@ -151,8 +154,8 @@ test('生产路径候选过滤：日志节点挡、correction 豁免、code/低�
   assert.ok(text.includes('每日三省'), 'hard_rule 仍可注入（允许池，非黑名单对象）')
   assert.ok(!text.includes('市场洞察（每日追加）'), '日志节点必须被黑名单挡下')
   assert.ok(!text.includes('export function foo'), 'code_ 节点必须排除')
-  assert.ok(!text.includes('低分副本'), 'score<0.1 必须排除')
+  assert.ok(!text.includes('无分副本'), 'score<=0 必须排除')
   const lines = text.match(/- \[knowledge\|/g) || []
-  assert.equal(lines.length, 4, '去重后应为 4 条（log/code/低分排除 + 同摘要 160 字去重收 1 条）')
+  assert.equal(lines.length, 4, '去重后应为 4 条（log/code/无分排除 + 同摘要 160 字去重收 1 条）')
   assert.ok(lines.length <= 5, '注入上限 5 条')
 })

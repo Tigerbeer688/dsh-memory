@@ -1609,7 +1609,13 @@ export function installMemoryHooks(ctx: Context, mdcg: MdcgClient | null, opts: 
                 const tagText = Array.isArray(fm.tags) ? (fm.tags as unknown[]).map(String).join(' ') : String(fm.tags || '')
                 const isConfirmedLesson = tagText.includes('correction') || tagText.includes('已确认教训')
                 if (!isConfirmedLesson && /^##\s*\d{4}-\d{2}-\d{2}/m.test(content)) continue
-                if (!(preview.length > 20 && score >= 0.1)) continue
+                // 分数门槛（2026-12-22 RRF 回归修复）：原 `score >= 0.1` 是旧 bm25 分口径
+                // （top 命中 0.2~0.5）。0.12.x 上游把 cg(op=read) 默认召回改成 RRF 融合
+                // （mdcos.py RRF_K=60，score=Σw/(60+rank)，单路 top1=1/61≈0.0164），
+                // 全部候选恒 < 0.1 → 被整批过滤 → 教训块从 0.12.1 起从未注入（实测
+                // 523/524 步 lesson=null）。RRF 分恒正，改为 `score > 0` 只挡无分/0 分，
+                // 对旧 bm25 口径同样兼容；排序仍走 adjusted（相对次序不受绝对量级影响）。
+                if (!(preview.length > 20 && score > 0)) continue
                 const nodeIsMarket = MARKET_DOMAIN_RE.test(tagText) || MARKET_DOMAIN_RE.test(preview)
                 const domainPenalized = !queryIsMarket && nodeIsMarket
                 // C7：fact 用**更宽的正文窗口**（600 字）提取——preview 已在上面被

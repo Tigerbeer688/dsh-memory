@@ -183,7 +183,16 @@ function main() {
   const records = []
   let noArchive = 0
   let noAnchors = 0
+  // 2026-12-22 诊断：区分「本步无教训块注入(lesson=null)」与「有教训但无 cites」。
+  // 旧的通用提示把两者都归为"C8a 未上线"，误导——实测 199/200 步是 lesson=null
+  // （教训块被域过滤/recentInjected 挡掉，根本没进上下文），不是格式没上线。
+  let noLesson = 0
+  let lessonNoCites = 0
   for (const [sid, list] of by) {
+    for (const r of list) {
+      if (r.lesson == null) noLesson += 1
+      else if (!hasAnchors(r)) lessonNoCites += 1
+    }
     const noAnchorSteps = list.filter((r) => !hasAnchors(r)).length
     noAnchors += noAnchorSteps
     const archive = archiveOf(sid)
@@ -245,11 +254,17 @@ function main() {
   console.log(`窗口：最近 ${DAYS} 天；回执行 ${sel.length}；涉及会话 ${by.size}`)
   console.log(`可算采纳的步（回执带 items+cites）：${n}`)
   if (noArchive) console.log(`⚠️ 无会话存档而跳过的步：${noArchive}（存档缺失/已清理，非判定为未采纳）`)
-  if (noAnchors) console.log(`ℹ️ 旧格式步（无 items，不计）：${noAnchors}`)
+  if (noAnchors) console.log(`ℹ️ 无采纳锚点步（无 items/cites，不计）：${noAnchors}`)
   if (dupRemoved) console.log(`ℹ️ 同一回复去重（burst 注入只算一次）：-${dupRemoved} 步`)
   if (!n) {
-    console.log('\n没有可算的步。新格式（C8a）上线后才有 items/cites；历史回执无法回溯计算——')
-    console.log('这是设计边界，不是"采纳率为 0"。')
+    console.log('\n没有可算的步——回执里没有任何带 cites 的注入锚点。')
+    console.log(`诊断（${sel.length} 条回执）：本步无教训块注入(lesson=null) ${noLesson} 条；`)
+    console.log(`  有教训块但无 cites ${lessonNoCites} 条；其余为带 cites 但被去重/无存档。`)
+    console.log('根因（2026-12-22 已定位并修复）：hooks.ts 候选过滤门槛 score>=0.1 是旧 bm25 分口径，')
+    console.log('  而 0.12.x 上游 cg(op=read) 改 RRF 分（RRF_K=60，top1≈0.0164），全部候选恒 <0.1 被滤光')
+    console.log('  → chosen 空 → kText 空 → 不 push knowledge-recall 块 → lesson=null。已改为 score>0。')
+    console.log('这不是"C8a 格式未上线"，也不是"采纳率为 0"——是教训块根本没进上下文，无从采纳。')
+    console.log('若修复后仍见 lesson=null：那是本步无真实用户消息（schedule/合成消息），属预期。')
     return
   }
   console.log(`\ncited ${cnt.cited}（${(100 * cnt.cited / n).toFixed(0)}%）· `
