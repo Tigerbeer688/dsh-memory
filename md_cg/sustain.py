@@ -62,7 +62,7 @@ from . import crypto
 from .datapath import aux_root
 from .fsutil import (FileLock, append_jsonl, atomic_write, count_jsonl,
                      ends_mid_line, publish, read_jsonl)
-from .mdcg import LAYERS
+from .mdcg import LAYERS, LAYER_SKIP_DIRS
 
 STAMP_VERSION = 1
 SUSTAIN_LOG = "_sustain.jsonl"
@@ -784,12 +784,13 @@ def mutual_status(cg, peer: str, *, d: str = None, name: str = "md_cg",
 # 诊断（只读）
 # --------------------------------------------------------------------------
 
-# 生效条件：root 必填，对模块常量 LAYERS 各层 os.walk 统计以 .md 结尾的文件名个数并返回 n（不解析正文）。
+# 生效条件：root 必填，对模块常量 LAYERS 各层 os.walk 统计以 .md 结尾的文件名个数并返回 n（不解析正文）；剪 LAYER_SKIP_DIRS（_trash）与 _scan_nodes 同口径——否则层内 _trash 的存量 .md 被算进「磁盘节点数」，与索引（不收录 _trash）永远不等，index_drift 永不消、heal 每轮 rebuild_index。
 def _count_node_files(root: str) -> int:
     """轻量统计磁盘节点数（只数文件名，不解析正文）。"""
     n = 0
     for layer in LAYERS:
-        for _dp, _dirs, files in os.walk(os.path.join(root, layer)):
+        for _dp, dirs, files in os.walk(os.path.join(root, layer)):
+            dirs[:] = [d for d in dirs if d not in LAYER_SKIP_DIRS]
             n += sum(1 for f in files if f.endswith(".md"))
     return n
 
